@@ -1,7 +1,7 @@
 // Row painting: one collapsed line per tool, and the stock cell a row opens
 // into. Everything here is pure rendering plus the trace registry.
 import { Box, Container, MouseRegion, sliceByColumn, Text, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { CollapsedLine, italicText, quietText, thinkingMarkdown } from "./line.js";
+import { CollapsedLine, cachedThinkingMarkdown, italicText, quietText } from "./line.js";
 export { CollapsedLine };
 import {
   createBashToolDefinition,
@@ -35,16 +35,15 @@ import {
 import {
   entryIsLive,
   isRunOpen,
-  runErrorCount,
   runHasLive,
-  runToolNames,
+  bumpRun,
+  runRevision,
   toggleRunOpen,
-  traceBump,
   traceEntries,
   traceOwnerId,
   traceOwnerPoke,
   tracePokeOwner,
-  traceRevisionCount,
+  traceRunSummary,
   traceRuns,
   traceSync,
   traceUpsert,
@@ -54,6 +53,8 @@ import {
 } from "./trace.js";
 
 const COUNT_GAP = 2;
+const EMPTY_IDS: readonly string[] = [];
+const EMPTY_LINES: string[] = [];
 
 /** Working-spinner quantum: Pi Loader's own 80ms cadence and braille frames.
  *  Same speed, arbitrary phase — see the note on breatheFrame. */
@@ -321,6 +322,10 @@ function buildOpenedRow(
     cwd: ownerCtx?.cwd ?? process.cwd(),
     args: entry.args,
     state: entry,
+    // Every opened row must render as ITSELF: the owner context belongs to
+    // the run's first tool, and stock renderers read toolCallId (e.g. for
+    // per-call timing/details).
+    toolCallId: entry.id,
     lastComponent: entry.collapseCall,
     isPartial: entry.isPartial,
     isError: entry.isError,
@@ -419,11 +424,11 @@ function runSpan(runId: number): { startedAt?: number; endedAt?: number } {
 
 /** Run-level header text: tool counts, thinking count, and any failure count. */
 function headerSummary(runId: number, theme: Theme): string {
-  const styled = summarizeRun(runToolNames(runId), runThinkingCount(runId));
+  const run = traceRunSummary(runId);
+  const styled = summarizeRun(run.toolNames, runThinkingCount(runId));
   const summary = styled ? quietText(theme, styled) : "";
-  const errors = runErrorCount(runId);
-  return errors > 0
-    ? `${summary}${summary ? " · " : ""}${italicText(theme, theme.fg("error", `${errors} error`))}`
+  return run.errorCount > 0
+    ? `${summary}${summary ? " · " : ""}${italicText(theme, theme.fg("error", `${run.errorCount} error`))}`
     : summary;
 }
 
@@ -453,15 +458,16 @@ function addThinkingPreview(
   // A thinking that already grew its own (traced) tool is done: the tool
   // row spins, this preview settles to the rail.
   const thinkingLive = isSpinningLiveItem(item);
+  item.markdown ??= {};
   const thinkingRow = item.open
-    ? thinkingMarkdown(item.text, liveOutputPad(pi), theme)
+    ? cachedThinkingMarkdown(item.markdown, item.text, liveOutputPad(pi), theme)
     : new CollapsedLine(thinkingRowPreview(theme, item.text), theme.fg("dim", formatCharCount(item.text.length)), liveOutputPad(pi), theme, thinkingLive);
   trace.addChild(
     new MouseRegion(thinkingRow, (event: any) => {
       if (!event || event.type !== "click") return undefined;
       // Per-line expansion: only the clicked thinking opens.
       item.open = !item.open;
-      traceBump();
+      bumpRun(runId);
       tracePokeOwner(runId);
       return { handled: true };
     }),
@@ -482,7 +488,6 @@ function addFooter(
     new MouseRegion(footer, (event: any) => {
       if (!event || event.type !== "click") return undefined;
       toggleRunOpen(traceEntries.get(toolCallId)?.runId ?? runId);
-      traceBump();
       tracePokeOwner(traceEntries.get(toolCallId)?.runId ?? runId);
       return { handled: true };
     }),
@@ -551,7 +556,6 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
       if (!event || event.type !== "click") return undefined;
       const target = liveRun();
       toggleRunOpen(target);
-      traceBump();
       tracePokeOwner(target);
       return { handled: true };
     });
@@ -603,7 +607,7 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
       new MouseRegion(row, (event: any) => {
         if (!event || event.type !== "click") return undefined;
         entry.rowOpen = !entry.rowOpen;
-        traceBump();
+        bumpRun(entry.runId);
         tracePokeOwner(entry.runId);
         return { handled: true };
       }),
@@ -638,62 +642,99 @@ function buildTraceFor(
 ): Component {
   const trace = new Container() as Container & { collapseOwner?: unknown };
   trace.collapseOwner = ownerCtx;
-  let painted = "";
-  let paintedShape = "";
   let lastPaintAt = 0;
+  // Last painted frame and the run revision it described. Non-owners do
+  // only two Map lookups and an integer compare per frame: with one mounted
+  // component per tool, scanning the whole run from every member made a
+  // k-tool run cost O(k^2) per frame.
+  let seenRun = -1;
+  let seenOwner = false;
+  let seenRev = -1;
+  let seenOpen = false;
+  let seenCols = -1;
+  let seenPad = -1;
+  let seenExpanded = false;
+  let seenLiveRev = -1;
+  let seenActive = false;
+  let seenSecond = -1;
+  let seenRowMask = "";
+  let seenErrors = -1;
+  let seenThinkMask = "";
   const sync = (): boolean => {
     const current = traceEntries.get(toolCallId)?.runId ?? runId;
-    const ids = traceRuns.get(current) ?? [];
+    const ids = traceRuns.get(current) ?? EMPTY_IDS;
     // Which component of the run paints it? The owner is the run's first
     // tool; every other mounted member renders nothing.
     const isOwner = ids[0] === toolCallId || (ids.length === 0 && traceOwnerId(current) === toolCallId);
-    if (process.env.COLLAPSE_TRACE_DEBUG) console.error("SYNC", toolCallId, "run", current, "ids", JSON.stringify(ids), "owner", isOwner, "open", isRunOpen(current));
-    const live = runHasLive(current);
-    const active = live || runThinkingLive(current);
-    const now = Date.now();
+    if (process.env.COLLAPSE_TRACE_DEBUG) console.error("SYNC", toolCallId, "run", current, "ids", JSON.stringify(ids), "owner", isOwner, "rev", runRevision(current));
+    if (!isOwner) {
+      // The fast path: an empty member's output cannot change with its run.
+      if (seenOwner && trace.children.length > 0) trace.clear();
+      seenRun = current;
+      seenOwner = false;
+      return false;
+    }
     // renderCall updates this on every reuse (Pi hands a fresh context when
     // ctrl+o flips); paint with the latest one, not the creation closure.
     const ownerNow = (trace as { collapseOwner?: unknown }).collapseOwner ?? ownerCtx;
-    // Everything the paint reads: a repaint is needed whenever any of it
-    // moves (click, delta, re-plan, a whole second for the live clock).
-    // Width/pad/expanded matter too: label budgets and the stock cell depth
-    // are baked in at paint time. `painted` stays stale when a live repaint
-    // is throttled, so the next tick (80ms breather) catches up.
-    // Shape = everything except the stream revision and the clock: a user
-    // action (open, resize, ctrl+o, owner swap) paints immediately; only
-    // stream-driven churn is rate-limited to the breather cadence.
-    // Row/thinking open flags are user actions, not stream churn: they
-    // must repaint immediately even while the run is live.
-    // Per-row live/count flags: a result landing must paint immediately,
-    // even while the rest of the run still streams.
-    const rowFlags = ids.map((id) => {
-      const entry = traceEntries.get(id);
-      return `${entry?.rowOpen ? "1" : "0"}${entry?.isPartial ? "1" : "0"}${entry?.count ?? ""}`;
-    }).join(",");
-    const thinkFlags = runThinkingItems(current).map((item) => (item.open ? "1" : "0")).join("");
-    // Only an open run shows the live preview text; a closed run's header
-    // changes with the count alone, so don't repaint it on every token.
+    const rev = runRevision(current);
+    const summary = traceRunSummary(current);
     const openRun = isRunOpen(current);
+    const cols = currentColumns() ?? -1;
+    const pad = liveOutputPad(pi);
+    const expanded = !!(ownerNow as { expanded?: unknown })?.expanded;
+    // Only an open run shows the live preview text; a closed run's header
+    // changes with the count alone (which bumps the run revision), so don't
+    // include the per-delta token revision in its gate.
     const liveRev = openRun ? liveThinkingRevision(current) : 0;
-    const shape = [
-      current, isOwner, openRun, runThinkingCount(current),
-      isRunHidden(current), live, active, currentColumns(), liveOutputPad(pi),
-      !!(ownerNow as { expanded?: unknown })?.expanded, rowFlags, thinkFlags,
-      liveRev,
-    ].join("|");
-    const signature = `${shape}|${traceRevisionCount()}|${active ? Math.floor(now / 1000) : 0}`;
-    if (signature === painted) return false;
-    if ((live || active) && shape === paintedShape && lastPaintAt !== 0 && now - lastPaintAt < 70) return false;
-    painted = signature;
-    paintedShape = shape;
-    lastPaintAt = now;
-    if (!isOwner) {
-      trace.clear();
-      return true;
+    const thinkingItems = runThinkingItems(current);
+    let thinkingMask = "";
+    if (thinkingItems.length > 0) {
+      thinkingMask = thinkingItems.map((item) => (item.open ? "1" : "0")).join("");
     }
+    const active = summary.live || runThinkingLive(current);
+    const second = active ? Math.floor(Date.now() / 1000) : 0;
+    // Fast path: no input moved, no paint. Compare fields rather than
+    // building a signature string every frame for every owner.
+    if (
+      seenOwner && current === seenRun && rev === seenRev &&
+      openRun === seenOpen && cols === seenCols && pad === seenPad &&
+      expanded === seenExpanded && liveRev === seenLiveRev &&
+      summary.rowMask === seenRowMask && summary.errorCount === seenErrors &&
+      thinkingMask === seenThinkMask && active === seenActive && second === seenSecond
+    ) return false;
+    // The run revision moved but no structural fact did: stream churn.
+    // Terms are user actions and must paint immediately; only argument/
+    // result churn is rate-limited to the breather cadence.
+    const structuralSame =
+      seenOwner && current === seenRun &&
+      openRun === seenOpen && cols === seenCols && pad === seenPad &&
+      expanded === seenExpanded && liveRev === seenLiveRev &&
+      summary.rowMask === seenRowMask && summary.errorCount === seenErrors &&
+      thinkingMask === seenThinkMask && active === seenActive && second === seenSecond;
+    if (structuralSame && active && lastPaintAt !== 0 && Date.now() - lastPaintAt < 70) return false;
+    seenRun = current;
+    seenOwner = true;
+    seenRev = rev;
+    seenOpen = openRun;
+    seenCols = cols;
+    seenPad = pad;
+    seenExpanded = expanded;
+    seenLiveRev = liveRev;
+    seenActive = active;
+    seenSecond = second;
+    seenRowMask = summary.rowMask;
+    seenErrors = summary.errorCount;
+    seenThinkMask = thinkingMask;
+    lastPaintAt = Date.now();
+    // paintTrace clears then rebuilds. If a stock renderer throws, restore
+    // the previous children: fail-open means keep the last good frame, not
+    // blank the transcript (the render catch below only hides the throw).
+    const previousChildren = trace.children;
     try {
       paintTrace(trace, current, toolCallId, theme, ownerNow, pi);
     } catch (error) {
+      trace.children = previousChildren;
       const stack = (error as { stack?: unknown })?.stack;
       if (process.env.ROWS_DEBUG) console.error("PAINT ERROR", toolCallId, "run", current, stack ?? error);
       throw error;
@@ -701,7 +742,7 @@ function buildTraceFor(
     return true;
   };
   const paintRender = trace.render.bind(trace);
-  trace.render = (width: number): string[] => {
+  trace.render = (width: number): readonly string[] => {
     try {
       sync();
     } catch {
@@ -711,6 +752,7 @@ function buildTraceFor(
     // Pi's self shell adds the separator blank line itself (see
     // ToolExecutionComponent.render); the render wrap strips it when this
     // block glues to the row above. Keep this component free of spacing.
+    if (trace.children.length === 0) return EMPTY_LINES;
     return paintRender(width);
   };
   sync();
@@ -743,12 +785,22 @@ function stockBox(theme: Theme, state: CollapseSlots, isPartial: unknown, isErro
 /** Tool instances known to collapse, for visibility-toggle pokes. The toggle
  *  re-renders thinking blocks but explicitly skips tool components, so
  *  settled rows would stay stale without a poke through their invalidators.
- *  (No toggle event exists, hence the poll below.) Cleared on session_start. */
-const collapsePoke = new Set<object>();
+ *  (No toggle event exists, hence the poll below.) Weak references: a Pi
+ *  rebuild drops components, and the old strong Set kept every compacted
+ *  row (and its whole tree) alive until the next session start. */
+const POKE_REF = Symbol("collapsePokeRef");
+const collapsePoke = new Set<WeakRef<object>>();
 
 /** Register a tool instance for visibility-toggle pokes (see collapsePoke). */
 function trackCollapse(state: CollapseSlots, context: any): void {
-  collapsePoke.add(state);
+  if (state && typeof state === "object") {
+    const tagged = state as unknown as { [POKE_REF]?: WeakRef<object> };
+    if (!tagged[POKE_REF] || !collapsePoke.has(tagged[POKE_REF]!)) {
+      const ref = new WeakRef(state);
+      tagged[POKE_REF] = ref;
+      collapsePoke.add(ref);
+    }
+  }
   if (typeof context?.invalidate === "function") state.collapseInvalidate = context.invalidate;
 }
 
@@ -925,7 +977,12 @@ export function resetRowsState(): void {
 /** Invalidate every known tool: the visibility toggle changes the render mode
  *  but Pi only repaints assistant messages, so settled rows need a poke. */
 export function pokeAllCollapse(): void {
-  for (const state of collapsePoke) {
+  for (const ref of [...collapsePoke]) {
+    const state = ref.deref();
+    if (!state) {
+      collapsePoke.delete(ref);
+      continue;
+    }
     try {
       (state as { collapseInvalidate?: () => void }).collapseInvalidate?.();
     } catch {

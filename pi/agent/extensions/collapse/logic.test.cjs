@@ -232,6 +232,16 @@ function check(name, cond, extra) {
   );
   check("args collapsed ellipsis is Pi's", logic.fallbackArgsText({ a: "x".repeat(200) }, false).endsWith("..."), JSON.stringify(logic.fallbackArgsText({ a: "x".repeat(200) }, false).slice(-6)));
   {
+    // The expanded branch used to JSON.stringify every whole value: a
+    // multi-MB foreign argument allocated its full pretty form per frame.
+    const huge = logic.fallbackArgsText({ body: "x".repeat(100000), other: { a: 1 } }, true);
+    check("expanded args bound a huge value", huge.length < 5000, String(huge.length));
+    const circular = {}; circular.self = circular;
+    check("circular args do not throw", typeof logic.fallbackArgsText(circular, true) === "string");
+    const hugeArray = logic.fallbackArgsText({ list: Array.from({ length: 10000 }, (_, i) => i) }, false, 80);
+    check("collapsed args bound a huge array", hugeArray.length <= 80, String(hugeArray.length));
+  }
+  {
     const ten = Array.from({ length: 25 }, (_, i) => `line ${i}`).join("\n");
     const preview = logic.previewLines(ten, false);
     check("preview is ten lines", preview.lines.length === 10 && preview.lines[9] === "line 9", JSON.stringify(preview.lines.length));
@@ -539,6 +549,8 @@ function check(name, cond, extra) {
       JSON.stringify(plan([msg("assistant", [call("a", "read")]), msg("assistant", [think("  "), call("b", "bash")])])) === '[["a","b"]]');
     check("missing ids are skipped",
       JSON.stringify(plan([msg("assistant", [call("a", "read"), { type: "toolCall", name: "bash" }])])) === '[["a"]]');
+    check("duplicate ids are placed once",
+      JSON.stringify(plan([msg("assistant", [call("a", "read"), call("a", "read")])])) === '[["a"]]');
     // Invisible blocks must not split: a split would leave a blank line with
     // nothing between the rows.
     check("hidden custom messages do not split",

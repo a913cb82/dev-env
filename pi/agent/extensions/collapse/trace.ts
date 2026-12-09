@@ -47,6 +47,9 @@ export interface TraceEntry extends CollapseSlots {
   argsComplete: boolean;
   hasResult: boolean;
   result?: any;
+  /** Change detector for rebuilt result objects (partials arrive as a new
+   *  object each delta; comparing only hasResult missed same-length text). */
+  resultSig?: string;
   /** Pi's own execution duration, when the tool event carried one. Opened
    *  rows must use their own value: the owner context belongs to the first
    *  tool of the run, not to every row. */
@@ -177,10 +180,33 @@ export const boundaryReasons: string[] = [];
  *  prose) reposition runs but never close a turn: only hard boundaries
  *  (user messages, session starts, foreign tools) strand thinking. */
 let hardBoundarySeq = 0;
+
+/** Per-run change counter. A run's view repaints only when its own snapshot
+ *  moves; the old global revision made every live delta repaint every
+ *  settled run in the transcript. */
+const runRevisions = new Map<number, number>();
+export function runRevision(runId: number): number {
+  return runRevisions.get(runId) ?? 0;
+}
+export function bumpRun(runId: number): void {
+  runRevisions.set(runId, (runRevisions.get(runId) ?? 0) + 1);
+}
+
+/** Cached tool-derived facts for one run, keyed by its revision. The frame
+ *  loop asks every mounted member about its run; without this cache the
+ *  owner scanned the whole run (names, liveness, errors) on every frame,
+ *  which made a run of k tools cost O(k^2) per frame. */
+interface RunSummary {
+  live: boolean;
+  errorCount: number;
+  toolNames: string[];
+  /** Cheap per-row state for the paint gate: open, streaming, count. */
+  rowMask: string;
+}
+const runSummaryCache = new Map<number, { rev: number; summary: RunSummary }>();
 /** Newest-tool stamp per run: the turn a run's tools rendered in. */
 const runTurnSeq = new Map<number, number>();
 export function traceBoundary(reason = "?") {
-  traceBump();
   traceRunId = allocRunId();
   hardBoundarySeq++;
   boundaryReasons.push(`${reason}#${traceRunId}`);
@@ -189,7 +215,6 @@ export function traceBoundary(reason = "?") {
 }
 /** Same-turn split (leading/trailing prose): new run, same turn. */
 export function traceSoftBoundary(reason = "?") {
-  traceBump();
   traceRunId = allocRunId();
   boundaryReasons.push(`${reason}#${traceRunId}`);
   if (boundaryReasons.length > 8) boundaryReasons.shift();
@@ -225,6 +250,8 @@ export function resetTraceState(): void {
   nextRunId = 0;
   traceRunId = allocRunId();
   traceHistoryPhase = false;
+  runRevisions.clear();
+  runSummaryCache.clear();
 }
 
 /** Run-level header: every run rests closed (one header line), live or
@@ -247,6 +274,7 @@ export function isRunOpen(runId: number): boolean {
 }
 
 export function toggleRunOpen(runId: number): void {
+  bumpRun(runId);
   if (runOpen.has(runId)) {
     runOpen.delete(runId);
     // Closing the block is an explicit return to the one-line view. Every
@@ -266,15 +294,6 @@ export function toggleRunOpen(runId: number): void {
   }
 }
 
-export function runToolNames(runId: number): string[] {
-  const out: string[] = [];
-  for (const id of traceRuns.get(runId) ?? []) {
-    const entry = traceEntries.get(id);
-    if (entry) out.push(entry.toolName);
-  }
-  return out;
-}
-
 /** A tool call is live while Pi streams it, executes it, or streams its
  *  partial result. `isPartial` is the normal signal; the second arm covers
  *  a call being written before Pi flips that flag. History rows never count:
@@ -286,21 +305,33 @@ export function entryIsLive(entry: TraceEntry | undefined): boolean {
 }
 
 export function runHasLive(runId: number): boolean {
-  for (const id of traceRuns.get(runId) ?? []) {
-    if (entryIsLive(traceEntries.get(id))) return true;
-  }
-  return false;
+  return traceRunSummary(runId).live;
 }
 
-/** Failed rows inside the run: the resting header shows the count, so an
- *  error is visible without opening the block. */
-export function runErrorCount(runId: number): number {
-  let count = 0;
+/** Snapshot of the tool-derived run facts, recomputed only when the run's
+ *  revision changes. Callers that need fresh data after a mutation bump the
+ *  run first (traceUpsert/traceSync/toggleRunOpen/detach). */
+export function traceRunSummary(runId: number): RunSummary {
+  const rev = runRevision(runId);
+  const hit = runSummaryCache.get(runId);
+  if (hit && hit.rev === rev) return hit.summary;
+  const toolNames: string[] = [];
+  let live = false;
+  let errorCount = 0;
+  let rowMask = "";
   for (const id of traceRuns.get(runId) ?? []) {
-    if (traceEntries.get(id)?.isError) count++;
+    const entry = traceEntries.get(id);
+    if (!entry) continue;
+    toolNames.push(entry.toolName);
+    if (entry.isError) errorCount++;
+    if (!live && entryIsLive(entry)) live = true;
+    rowMask += `${entry.rowOpen ? 1 : 0}${entry.isPartial ? 1 : 0}${entry.count ?? ""}|`;
   }
-  return count;
+  const summary = { live, errorCount, toolNames, rowMask };
+  runSummaryCache.set(runId, { rev, summary });
+  return summary;
 }
+
 
 /** The run the next live tool will join (the join pointer). Live thinking
  *  that already grew its own toolCall (same message) belongs to this run
@@ -344,11 +375,13 @@ export function registerRunRemap(hook: RunRemapHook): void {
 }
 
 export function applyPlannedRuns(groups: string[][], keepLivePointer = false): void {
-  traceBump();
   plannedRunById.clear();
+  runRevisions.clear();
+  runSummaryCache.clear();
   const byId = new Map(traceEntries);
   const planned = new Set<string>();
   const oldToNew = new Map<number, number[]>();
+  const oldOpen = new Set(runOpen);
   traceRuns.clear();
   traceOwnerPoke.clear();
   runTurnSeq.clear();
@@ -356,14 +389,17 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
     const ids = group.filter((id) => byId.has(id));
     if (ids.length === 0) continue;
     const runId = allocRunId();
+    let turn = 0;
     for (const id of ids) {
       const entry = byId.get(id)!;
       noteRemap(oldToNew, entry.runId, runId);
       entry.runId = runId;
       planned.add(id);
       plannedRunById.set(id, runId);
+      if (entry.turnSeq > turn) turn = entry.turnSeq;
     }
     traceRuns.set(runId, [...ids]);
+    runTurnSeq.set(runId, turn);
   }
   // Everything the plan did not name keeps the grouping it already had.
   // Assigning one run per tool here scattered live runs that happened to be
@@ -382,19 +418,29 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   for (const ids of orphans.values()) {
     const live = ids.some((id) => byId.get(id)!.history !== true);
     const runId = allocRunId();
+    let turn = 0;
     for (const id of ids) {
       const entry = byId.get(id)!;
       noteRemap(oldToNew, entry.runId, runId);
       entry.runId = runId;
+      if (entry.turnSeq > turn) turn = entry.turnSeq;
     }
     traceRuns.set(runId, [...ids]);
+    runTurnSeq.set(runId, turn);
     // A live orphan keeps the turn it rendered in; without the stamp the
     // next thinking guess would defer as if a turn boundary had fired.
-    if (live) {
-      lastLiveRun = runId;
-      runTurnSeq.set(runId, hardBoundarySeq);
-    }
+    // Several live groups can survive a re-plan: the join pointer must name
+    // the newest (highest run id), not whichever the Map iterated last.
+    if (live && (lastLiveRun === undefined || runId > lastLiveRun)) lastLiveRun = runId;
   }
+  // A run the user opened stays open across a re-plan; if the planner split
+  // it, the first target keeps the state (the others start closed).
+  const carriedOpen = new Set<number>();
+  for (const [oldId, targets] of oldToNew) {
+    if (oldOpen.has(oldId) && targets[0] !== undefined) carriedOpen.add(targets[0]);
+  }
+  runOpen.clear();
+  for (const runId of carriedOpen) runOpen.add(runId);
   // traceRunId always names the run the next tool joins. With live entries
   // in flight it must stay on the newest live run, or the next tool opens a
   // second block with no visible message between them (the deferred history
@@ -436,30 +482,23 @@ export function pruneTrace(keepIds: ReadonlySet<string>): number {
     runs.set(entry.runId, ids);
   }
   traceRuns.clear();
-  for (const [runId, ids] of runs) traceRuns.set(runId, ids);
+  for (const [runId, ids] of runs) {
+    traceRuns.set(runId, ids);
+    // A surviving run can lose rows (compaction keeps a suffix). The
+    // owner's cached frame must notice the new count/owner.
+    bumpRun(runId);
+  }
   for (const runId of [...traceOwnerPoke.keys()]) if (!runs.has(runId)) traceOwnerPoke.delete(runId);
   for (const runId of [...runOpen]) if (!runs.has(runId)) runOpen.delete(runId);
   for (const runId of [...runTurnSeq.keys()]) if (!runs.has(runId)) runTurnSeq.delete(runId);
+  for (const runId of [...runRevisions.keys()]) if (!runs.has(runId)) runRevisions.delete(runId);
+  for (const runId of [...runSummaryCache.keys()]) if (!runs.has(runId)) runSummaryCache.delete(runId);
   for (const id of [...plannedRunById.keys()]) if (!traceEntries.has(id)) plannedRunById.delete(id);
   for (const id of [...historyTimings.keys()]) if (!traceEntries.has(id)) historyTimings.delete(id);
   // The join pointer may name a run that just died; the next live tool must
   // start a fresh block rather than join an empty one.
   if (!runs.has(traceRunId)) traceRunId = allocRunId();
-  if (removed > 0) traceBump();
   return removed;
-}
-
-/** Bumped on every observable change to run state (new/updated entry, run
- *  re-plan, boundary). The row view repaints when it moves, so a click or a
- *  streaming delta is never masked by a cached container. */
-let traceRevision = 0;
-
-export function traceBump(): void {
-  traceRevision++;
-}
-
-export function traceRevisionCount(): number {
-  return traceRevision;
 }
 
 export function traceOwnerId(runId: number): string | undefined {
@@ -506,7 +545,7 @@ export function traceUpsert(toolName: string, toolCallId: unknown, original: any
       history: traceHistoryPhase,
     };
     traceEntries.set(toolCallId, entry);
-    traceBump();
+    bumpRun(entry.runId);
     const run = traceRuns.get(entry.runId) ?? [];
     run.push(toolCallId);
     traceRuns.set(entry.runId, run);
@@ -525,31 +564,126 @@ export function traceUpsert(toolName: string, toolCallId: unknown, original: any
  *  the lengths are compared. A row is truncated in the middle, so a change
  *  deep inside a large argument cannot be displayed anyway. */
 const EXACT_ARGS_CHARS = 4096;
-const SIGNATURE_CHARS = 128;
+const SIGNATURE_CHARS = 96;
+const SIGNATURE_NODES = 256;
 
-/** Change detection for tool arguments. `JSON.stringify` was O(args) on
- *  every streaming delta — a `write` streaming a megabyte of content cost
- *  ~3.4ms per delta — and the only thing it bought was a repaint of a row
- *  whose visible head and tail had not changed. */
-function argsSignature(args: any): string {
+/** Bounded structural signature for large arguments. Strings are leaves:
+ *  their length is O(1), and only the displayed head/tail are copied. The
+ *  old version summed only TOP-LEVEL strings, so `edit` (strings nested in
+ *  `edits[]`) fell through to a full JSON.stringify on every delta. */
+function boundedSignature(value: any, depth: number, state: { nodes: number }): string {
+  if (state.nodes > SIGNATURE_NODES) return "…";
+  if (typeof value === "string") {
+    return `s${value.length}\0${value.slice(0, SIGNATURE_CHARS)}\0${value.slice(-SIGNATURE_CHARS)}`;
+  }
+  if (value === null) return "null";
+  if (typeof value !== "object") return `${typeof value}:${String(value)}`;
+  state.nodes++;
+  if (depth > 12) return "…";
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length && state.nodes <= SIGNATURE_NODES; i++) {
+      parts.push(boundedSignature(value[i], depth + 1, state));
+    }
+    if (value.length > parts.length) parts.push(`…${value.length - parts.length}`);
+    return `[${parts.join(",")}]`;
+  }
+  const parts: string[] = [];
+  for (const key of Object.keys(value)) {
+    if (state.nodes > SIGNATURE_NODES) {
+      parts.push("…");
+      break;
+    }
+    state.nodes++;
+    parts.push(`${key}=${boundedSignature(value[key], depth + 1, state)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/** Change detection for tool arguments. Never serializes a large value:
+ *  walk the tree once (strings are length-only leaves) and serialize exactly
+ *  only when the whole shape fits the exact budget. */
+function argsSignature(args: any, exact = false): string {
   try {
     if (args === null || typeof args !== "object") return JSON.stringify(args ?? null);
-    const keys = Object.keys(args);
+    // An OPEN row renders the full stock cell: every value is visible, so
+    // the bounded signature (head/tail only) would miss edits deep inside a
+    // large array. Closed rows keep the cheap path; open rows pay for truth.
+    if (exact) return JSON.stringify(args);
     let total = 0;
-    for (const key of keys) {
-      const value = args[key];
-      if (typeof value === "string") total += value.length;
+    let nodes = 0;
+    let tooBig = false;
+    const measure = (value: any, depth: number): void => {
+      if (tooBig) return;
+      if (++nodes > SIGNATURE_NODES * 4) {
+        tooBig = true;
+        return;
+      }
+      if (typeof value === "string") {
+        total += value.length;
+        if (total > EXACT_ARGS_CHARS) tooBig = true;
+        return;
+      }
+      if (value === null || typeof value !== "object") {
+        total += 8;
+        if (total > EXACT_ARGS_CHARS) tooBig = true;
+        return;
+      }
+      if (depth > 12) {
+        tooBig = true;
+        return;
+      }
+      if (Array.isArray(value)) {
+        total += 2;
+        for (const item of value) measure(item, depth + 1);
+      } else {
+        for (const key of Object.keys(value)) {
+          total += key.length + 4;
+          measure(value[key], depth + 1);
+        }
+      }
+    };
+    measure(args, 0);
+    if (!tooBig && total <= EXACT_ARGS_CHARS) return JSON.stringify(args);
+    return boundedSignature(args, 0, { nodes: 0 });
+  } catch {
+    return "?";
+  }
+}
+
+/** Change detection for results. A partial result arrives as a fresh object
+ *  each delta; comparing only `hasResult` missed a text change that kept the
+ *  same character count. Head/tail + length is enough for a truncated row. */
+function resultSignature(result: any): string {
+  try {
+    const content = (result as { content?: unknown })?.content;
+    if (!Array.isArray(content)) {
+      const text = typeof (result as { text?: unknown })?.text === "string"
+        ? (result as { text: string }).text
+        : "";
+      return `r${text.length}\0${text.slice(0, SIGNATURE_CHARS)}\0${text.slice(-SIGNATURE_CHARS)}`;
     }
-    if (total <= EXACT_ARGS_CHARS) return JSON.stringify(args);
-    let sig = "";
-    for (const key of keys) {
-      const value = args[key];
-      sig +=
-        typeof value === "string"
-          ? `|${key}:${value.length}:${value.slice(0, SIGNATURE_CHARS)}:${value.slice(-SIGNATURE_CHARS)}`
-          : `|${key}:${Array.isArray(value) ? `[${value.length}]` : typeof value}`;
+    let total = 0;
+    let head = "";
+    let tail = "";
+    for (const part of content) {
+      const text = typeof (part as { text?: unknown })?.text === "string"
+        ? (part as { text: string }).text
+        : "";
+      total += text.length;
+      if (head.length < SIGNATURE_CHARS * 2) {
+        head += text.slice(0, SIGNATURE_CHARS * 2 - head.length);
+      }
+      if (text) {
+        // Never concatenate the whole text just to keep its tail: a 10MB
+        // partial result allocated 10MB per delta in the old expression.
+        tail = text.length >= SIGNATURE_CHARS * 2
+          ? text.slice(-SIGNATURE_CHARS * 2)
+          : (tail + text).slice(-SIGNATURE_CHARS * 2);
+      }
     }
-    return sig;
+    const error = (result as { isError?: unknown })?.isError ? 1 : 0;
+    return `c${content.length}\0${total}\0${head}\0${tail}\0${error}`;
   } catch {
     return "?";
   }
@@ -566,7 +700,7 @@ export function traceSync(
   // Identity first: Pi hands the same args object back on every render pass,
   // so a re-render costs nothing. Serialize only when the object changed.
   if (entry.args !== args) {
-    const sig = argsSignature(args);
+    const sig = argsSignature(args, entry.rowOpen || entry.expanded);
     if (entry.argsSig !== sig) {
       entry.argsSig = sig;
       changed = true;
@@ -594,11 +728,13 @@ export function traceSync(
     entry.count = syncedCount;
     changed = true;
   }
-  if (result !== undefined && !entry.hasResult) {
+  if (result !== undefined) {
+    const sig = resultSignature(result);
+    if (entry.resultSig !== sig) {
+      entry.resultSig = sig;
+      changed = true;
+    }
     entry.hasResult = true;
-    entry.result = result;
-    changed = true;
-  } else if (result !== undefined) {
     entry.result = result;
   }
   const rawDuration = (context as { durationMs?: unknown } | undefined)?.durationMs ??
@@ -674,7 +810,7 @@ export function traceSync(
       }
     }
   }
-  if (changed) traceBump();
+  if (changed) bumpRun(entry.runId);
   return changed;
 }
 

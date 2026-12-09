@@ -105,10 +105,12 @@ size of a tool argument or a thinking block:
 - **Thinking labels** are built from the head and tail windows of the block,
   so a 1MB block relabels in 0.007ms instead of 7.7ms. A resize relabels in
   place, in the frame it lands (no poll wait, no message rebuild).
-- **Tool arguments** are compared by identity, and above 4096 characters by
-  shape + head + tail (a row is truncated in the middle, so a deep change is
-  invisible anyway): streaming 1MB into `write` costs 0.001ms per delta
-  instead of 3.4ms.
+- **Tool arguments** are compared by identity, then by a recursive bounded
+  signature: every string contributes its length and head/tail, including
+  strings nested inside arrays (`edit`), so a nested change is detected
+  without `JSON.stringify`. Above 4096 characters only the displayed
+  head/tail matters; an OPEN row uses exact JSON so a deep change cannot go
+  stale while its stock cell is visible.
 - **Generic summaries** stringify the head of a long argument, not the whole
   thing (1MB: 3.4ms → 0.008ms).
 - **Tree passes** (labels, detach, wrap) are O(components), and they run on
@@ -122,21 +124,26 @@ size of a tool argument or a thinking block:
   the host once, then each further delta updates the one item and, when the
   run is open, repaints that preview — measured at ~0.02ms per delta on a
   1,000-row transcript (~2ms for the first host scan).
-- **Run views are reused across invalidates.** The breathe timer pokes live
-  rows every 80ms; a signature of the run's visible state (plus the wall
-  clock, width, ctrl+o depth and open rows) decides whether to repaint.
-  Field updates and identical pokes return the same component; stream-driven
-  repaints of a live run are capped at the 80ms cadence, user clicks and
-  completions paint immediately.
+- **Every run has its own revision.** A mounted tool does two Map lookups
+  and an integer compare per frame; only a run's owner scans it, and only
+  when that run's revision moves. A live argument delta repaints its own run,
+  not every settled run (the old global revision caused exactly that storm).
+  The breathe timer pokes live rows every 80ms; stream-driven repaints are
+  capped at that cadence, while user clicks and completions paint
+  immediately. A run of k tools costs O(k) per change, not O(k²) per frame.
 - **Tokenized rows are cached per arguments object** (`bash` command
   segments, generic tool rows), because a run repaint must not re-tokenize
   every settled row. The styling pass stays per paint so theme changes apply.
 
 Measured on a 2,000-row synthetic transcript: warm label pass ~4ms, wrap
 pass ~10-12ms (both event/poll only), a streaming delta ~5µs, and a reused
-run view ~0.02ms. The rail adds ~0.6µs per thinking row per frame (≈0.2% of
-a core for a screenful). Registries are proportional to the transcript
-(~2.3KB per tool row), not to elapsed time.
+run view ~0.02ms. Collapsed frames on this PC: 2,000 tools ≈8–11ms vs ≈5–7ms
+stock; 8,000 tools ≈20–22ms vs ≈19–24ms stock. Expanded thinking reuses one
+Markdown per block (10KB: 6.6ms → 0.04ms/frame; 50KB: 23ms → 0.02ms); the
+slot's cache text is separate from the item's live text, so an open
+streaming preview still calls `setText` on every delta. The
+rail adds ~0.6µs per thinking row per frame. Registries are proportional to
+the transcript (~2.3KB per tool row), and compaction prunes them.
 
 ## Behaviour
 
@@ -322,9 +329,13 @@ still streaming is never removed whole: its prose can arrive after the
 thinking, and removing the row lost that prose (the block then started below
 it, and the header flickered between a label and the collapsed cell). And a
 thinking that precedes its OWN message's prose stays in the row as
-`▸N thinking` (a wheel while it streams) — even when the same message carries
-the tool call — because Pi mounts tool components after the whole row, so the
-block always sits below that prose. A thinking that arrives after an earlier block's tools still
+`▸N thinking` (a wheel while it streams) when the run's block mounts below
+that row (Pi mounts a message's own tool component after the whole row).
+When the run began at an earlier tool, its block already sits ABOVE the row:
+the thinking detaches into that block instead, which is still above the
+prose. A thinking that arrives after prose never attaches backward across
+that prose into an earlier block; it stands below the prose (or joins a
+later block). A thinking that arrives after an earlier block's tools still
 attaches backward into it.
 
 Parity on a real transcript: `node replay/parity.cjs <session.jsonl>
@@ -502,8 +513,8 @@ surface at rest:** the header
 appends a red `N error` when any row in the run failed, so a broken tool is
 visible without opening the block.
 `/collapse` reports the last detach pass (`walked N (T thinking, M tools);
-attached A; skipped S`) with one counter per outcome, including `streaming`
-and `ownprose`: a `nohome` that never drops to zero means the poll is not
+attached A; skipped S`) with one counter per outcome, including `streaming`,
+`ownprose`, and `prosebefore`: a `nohome` that never drops to zero means the poll is not
 seeing the tools.
 
 **Live rows.** Until a call has a result, an open run's row also streams

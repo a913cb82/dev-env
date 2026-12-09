@@ -12,7 +12,7 @@ import { Container, type Component } from "@earendil-works/pi-tui";
 import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, wheelFrameAt } from "./logic.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { currentColumns, isHiddenThinking, liveOutputPad } from "./settings.js";
-import { CollapsedLine, dimText as dim, quietText as quiet, thinkingMarkdown } from "./line.js";
+import { CollapsedLine, cachedThinkingMarkdown, dimText as dim, quietText as quiet, type MarkdownSlot } from "./line.js";
 
 /** Widget key for the invisible handle holder (renders zero lines). */
 export const WALKER_KEY = "collapse-thinking-walker";
@@ -65,6 +65,9 @@ let liveHostedRows = new WeakSet<object>();
 interface StandaloneView {
   open: boolean;
   expanded: boolean;
+  /** Reused expanded Markdown: a fresh instance per frame re-parsed the
+   *  whole thinking block (4ms at 4KB, 17ms at 41KB). */
+  markdown?: MarkdownSlot;
 }
 let standaloneViews = new WeakMap<object, StandaloneView>();
 
@@ -161,15 +164,9 @@ export function findStreamingRow(message?: unknown): unknown | undefined {
         return last;
       }
     }
-    if (one.length > 0) return undefined;
-    refreshThinkingRows();
-    const retry = live();
-    if (retry.length === 1) return retry[0];
-    const last = rowCache[rowCache.length - 1];
-    const lastLive = (last as { isStreaming?: unknown } | undefined)?.isStreaming === true;
-    if (message && last && isThinkingRow(last) &&
-        (rowMessage(last) === undefined || rowMessage(last) === message ||
-         (lastLive && isPendingAssistant(rowMessage(last))))) return last;
+    // No second full tree walk: the row list is refreshed by the settle/poll
+    // passes. A miss costs one frame; two walks per token was the expensive
+    // case (the row mounts on a later delta anyway).
     return undefined;
   } catch {
     return undefined;
@@ -208,7 +205,7 @@ export function resetLabelsState(): void {
   streamLabelAt = new WeakMap<object, number>();
   streamWrites = 0;
   standaloneMessages = new WeakSet<object>();
-  standaloneSeen = new WeakMap<object, { first: number; done?: number }>();
+  standaloneSeen = new WeakMap<object, { first: number; done?: number; streaming: boolean }>();
   rowCache = [];
   liveRows = [];
   rowByMessage = new WeakMap<object, unknown>();
@@ -224,7 +221,7 @@ export function resetLabelsState(): void {
  *  streaming/poll passes and detachPass; honored by the reconcile below. */
 let standaloneMessages = new WeakSet<object>();
 /** First sighting + completion per standalone message, for the duration. */
-let standaloneSeen = new WeakMap<object, { first: number; done?: number }>();
+let standaloneSeen = new WeakMap<object, { first: number; done?: number; streaming: boolean }>();
 export function setStandaloneThinking(message: unknown, on: boolean): void {
   try {
     if (!message || typeof message !== "object") return;
@@ -352,12 +349,13 @@ function escapeEnd(text: string, from = 0): number {
  *  plus the escape-aware offsets railLines needs to rewrite it. Matches by
  *  label identity (plus the extension's own styling), never by visible
  *  text, so prose repeating the preview can never match. */
-function findLabelLine(
+function findLabelLines(
   lines: string[],
   label: unknown,
   pad: number,
-): { index: number; at: number; textAt: number } | undefined {
-  if (typeof label !== "string" || label === "") return undefined;
+): Array<{ index: number; at: number; textAt: number }> {
+  const found: Array<{ index: number; at: number; textAt: number }> = [];
+  if (typeof label !== "string" || label === "") return found;
   const spaces = " ".repeat(Math.max(0, pad));
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -378,10 +376,18 @@ function findLabelLine(
       }
       j++;
     }
-    if (!whole) continue;
-    return { index: i, at, textAt };
+    if (whole) found.push({ index: i, at, textAt });
   }
-  return undefined;
+  return found;
+}
+
+/** First label line, for the inline swap (which owns exactly one line). */
+function findLabelLine(
+  lines: string[],
+  label: unknown,
+  pad: number,
+): { index: number; at: number; textAt: number } | undefined {
+  return findLabelLines(lines, label, pad)[0];
 }
 /** Put the run rail in the pad cell of the hidden-thinking line only. Rows
  *  are Pi's `Text` at `outputPad`, so the rail must replace that cell rather
@@ -408,11 +414,8 @@ function railLines(lines: string[], row: any, pi: ExtensionAPI): string[] {
     if (typeof label !== "string" || label === "") return lines;
     const pad = typeof row?.outputPad === "number" ? row.outputPad : liveOutputPad(pi);
     if (pad < 1) return lines;
-    const found = findLabelLine(lines, label, pad);
-    if (!found) return lines;
-    const line = lines[found.index];
-    if (typeof line !== "string") return lines;
-    const { at, textAt } = found;
+    const found = findLabelLines(lines, label, pad);
+    if (found.length === 0) return lines;
       // Replace the FIRST pad cell with the rail in the label's own style;
       // the remaining pad, the label and its style stay where Pi put them.
       // A streaming row is still live: spin the wheel in that same cell.
@@ -423,12 +426,19 @@ function railLines(lines: string[], row: any, pi: ExtensionAPI): string[] {
       if (STANDALONE_THINKING_LABEL.test(rowLabel)) return lines;
       const glyph = streaming ? WHEEL_FRAMES[wheelFrameAt()]! : ROW_RAIL;
       const out = lines.slice();
-      out[found.index] =
-        line.slice(0, at) +
-        line.slice(at + pad, textAt) +
-        glyph +
-        "\x1b[0m" +
-        line.slice(at + 1);
+      // One row can carry several hidden-thinking lines (thinking -> tool ->
+      // thinking in one message). Pi renders the same label on each; rail
+      // every one, not just the first.
+      for (const { index, at, textAt } of found) {
+        const line = out[index];
+        if (typeof line !== "string") continue;
+        out[index] =
+          line.slice(0, at) +
+          line.slice(at + pad, textAt) +
+          glyph +
+          "\x1b[0m" +
+          line.slice(at + 1);
+      }
       return out;
   } catch {
     return lines;
@@ -455,13 +465,18 @@ function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
     ? msg.timestamp
     : undefined;
   let seen = standaloneSeen.get(message as object);
+  const complete = msg?.stopReason != null && msg.stopReason !== "pending";
   if (!seen) {
-    seen = { first: start ?? now };
+    seen = { first: start ?? now, streaming: !complete };
     standaloneSeen.set(message as object, seen);
   }
   if (start !== undefined) seen.first = start;
-  const complete = msg?.stopReason != null && msg.stopReason !== "pending";
-  if (complete && seen.done === undefined) seen.done = now;
+  if (!complete) seen.streaming = true;
+  // Only a block observed while streaming has a completion time we saw.
+  // A message that was already complete at first sight (resume/reload) has
+  // no duration; stamping `now` rendered its AGE as the thinking time
+  // ("45m0s" for a 45-minute-old message).
+  if (complete && seen.done === undefined && seen.streaming) seen.done = now;
   const stated = typeof msg?.durationMs === "number" && Number.isFinite(msg.durationMs)
     ? Math.max(0, msg.durationMs)
     : undefined;
@@ -718,7 +733,8 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   const lines = ["", ...header.render(width)];
   if (!view.open) return lines;
   if (view.expanded) {
-    lines.push(...thinkingMarkdown(info.text, pad, theme).render(width));
+    view.markdown ??= {};
+    lines.push(...cachedThinkingMarkdown(view.markdown, info.text, pad, theme).render(width));
   } else {
     const preview = new CollapsedLine(
       quiet(theme, thinkingPreview(info.text, 240)),
@@ -733,6 +749,14 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   // the block's time, so the close row stays as short as the sample block.
   const footer = new CollapsedLine(quiet(theme, "Collapse"), "", pad, theme, false, "▴");
   lines.push(...footer.render(width));
+  // Pi's AssistantMessageComponent wraps a tool-less message in OSC 133
+  // zone marks. Replacing its lines must not silently drop shell-integration
+  // boundaries (same positions, zero display width).
+  const content = (message as { content?: Array<{ type?: unknown }> })?.content;
+  if (!Array.isArray(content) || !content.some((part) => part?.type === "toolCall")) {
+    lines[0] = "\x1b]133;A\x07" + lines[0];
+    lines[lines.length - 1] = "\x1b]133;B\x07\x1b]133;C\x07" + lines[lines.length - 1];
+  }
   return lines;
 }
 
@@ -787,9 +811,10 @@ function standaloneInlineRender(
     const theme = activeTheme() ?? plainTheme;
     const streaming = (row as { isStreaming?: unknown }).isStreaming === true ||
       message.stopReason == null || message.stopReason === "pending";
-    let swap: string[];
+    let swap: readonly string[];
     if (view.expanded) {
-      swap = thinkingMarkdown(text, pad, theme).render(width);
+      view.markdown ??= {};
+      swap = cachedThinkingMarkdown(view.markdown, text, pad, theme).render(width);
     } else {
       const preview = new CollapsedLine(
         quiet(theme, thinkingPreview(text, 240)),

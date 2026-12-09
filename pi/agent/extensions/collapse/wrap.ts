@@ -389,6 +389,12 @@ export function wrapToolComponent(
     const origRender = node.render.bind(node);
     const origHandleMouse = node.handleMouse.bind(node);
     const prevOf = getPrev ?? (() => undefined);
+    // What the last render actually did. Clicks must follow the lines the
+    // user is looking at: recomputing `gluesToPrev` here disagreed with the
+    // render after a thinking-visibility toggle (visible renders keep the
+    // blank, clicks still re-based +1) and after a partial/empty render.
+    let strippedLastRender = false;
+    let hasRendered = false;
     node.render = (width: number): string[] => {
       // Visible mode restores stock sections: bypass live, so a toggle
       // needs no unwrap pass and already-wrapped instances follow it.
@@ -399,6 +405,8 @@ export function wrapToolComponent(
         hidden = true;
       }
       const lines = origRender(width);
+      hasRendered = true;
+      strippedLastRender = false;
       if (!hidden) return lines;
       let strip = false;
       try {
@@ -407,6 +415,7 @@ export function wrapToolComponent(
         strip = false;
       }
       if (strip && Array.isArray(lines) && lines.length > 0 && lines[0] === "") {
+        strippedLastRender = true;
         return lines.slice(1);
       }
       return lines;
@@ -417,13 +426,20 @@ export function wrapToolComponent(
       if (typeof y !== "number") return origHandleMouse(event);
       // A kept blank must keep stock hit behavior: only re-base when the
       // render above stripped the same line.
-      let strip = false;
-      try {
-        strip = gluesToPrev(prevOf());
-      } catch {
-        strip = false;
+      if (hasRendered) {
+        if (!strippedLastRender) return origHandleMouse(event);
+      } else {
+        // No render has happened yet (a test or a synthetic click): fall
+        // back to the live predicate. Once anything rendered, the cached
+        // verdict governs, so a toggle can never leave clicks off by one.
+        let strip = false;
+        try {
+          strip = isHiddenThinking(pi) && gluesToPrev(prevOf());
+        } catch {
+          strip = false;
+        }
+        if (!strip) return origHandleMouse(event);
       }
-      if (!strip) return origHandleMouse(event);
       return origHandleMouse({ ...(event as Record<string, unknown>), y: y + 1 });
     };
     installedWraps.set(node, {
@@ -535,15 +551,17 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
         continue;
       }
       if (isWrappable(node, pi)) {
-        const kids = parent.children;
         // Resolve the previous sibling at render time: siblings above can be
         // removed (detached thinking rows), and a captured index then points
         // at the wrong node — the block would strip Pi's separator after
-        // prose instead of keeping it.
+        // prose instead of keeping it. Capture the PARENT, not its array:
+        // Container.clear() reassigns `children`, and a captured array
+        // would orphan the closure (the row then never strips again).
         const getPrev = (): unknown => {
-          if (!Array.isArray(kids)) return undefined;
-          const at = kids.indexOf(node);
-          return at > 0 ? kids[at - 1] : undefined;
+          const live = (parent as { children?: unknown[] }).children;
+          if (!Array.isArray(live)) return undefined;
+          const at = live.indexOf(node);
+          return at > 0 ? live[at - 1] : undefined;
         };
         if (wrapToolComponent(node, pi, getPrev)) counts.wrapped++;
         else counts.skipped++;
@@ -552,11 +570,11 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
         continue;
       }
       if (isThinkingRow(node)) {
-        const kids = parent.children;
         const getPrev = (): unknown => {
-          if (!Array.isArray(kids)) return undefined;
-          const at = kids.indexOf(node);
-          return at > 0 ? kids[at - 1] : undefined;
+          const live = (parent as { children?: unknown[] }).children;
+          if (!Array.isArray(live)) return undefined;
+          const at = live.indexOf(node);
+          return at > 0 ? live[at - 1] : undefined;
         };
         try {
           counts.spacers += dropLeadingSpacers(node, getPrev());

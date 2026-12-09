@@ -280,6 +280,126 @@ const loadFixture = (name) =>
       String(world.mod.runThinkingCount(run)));
   }
 
+  // R7b. Thinking, then a tool, then prose, all in one message. The run can
+  // start at an earlier block (owner ABOVE this row), so detaching the
+  // thinking puts it above the prose. Treating "own prose" as "standalone"
+  // left the thinking row below the block it belonged to.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "tool", id: "a", toolId: "a1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "a", stop: "toolUse" },
+      { op: "result", toolId: "a1", text: "one" },
+      { op: "turn" },
+      { op: "tick" },
+      { op: "start", id: "b" },
+      { op: "thinking", id: "b", text: "THINK-BEFORE-OWN-TOOL-PROSE" },
+      { op: "tool", id: "b", toolId: "b1", name: "bash", args: { command: "echo two" } },
+      { op: "text", id: "b", text: "PROSE AFTER OWN TOOL" },
+      { op: "end", id: "b", stop: "toolUse" },
+      { op: "result", toolId: "b1", text: "two" },
+      { op: "turn" },
+      { op: "tick" },
+    ]);
+    const lines = driver.dump(world).lines;
+    const header = lines.findIndex((l) => l.includes("bash"));
+    check("thinking joins the block above its own tool's prose",
+      header >= 0 && lines[header].includes("2 bash") && lines[header].includes("1 thinking"),
+      lines.join("\n"));
+    check("no standalone thinking below that block",
+      !lines.some((l) => /^\s*▸\d+ thinking\b/.test(l)), lines.join("\n"));
+
+    // Owner BELOW the row: keep the standalone label above the prose and
+    // keep the later block free of thinking.
+    const fresh = driver.createWorld(PI, { width: 100 });
+    await driver.restore(fresh, []);
+    await driver.runLive(fresh, [
+      { op: "user", text: "go" },
+      { op: "start", id: "b" },
+      { op: "thinking", id: "b", text: "THINK-FIRST-TURN" },
+      { op: "tool", id: "b", toolId: "b1", name: "bash", args: { command: "echo two" } },
+      { op: "text", id: "b", text: "PROSE AFTER OWN TOOL" },
+      { op: "end", id: "b", stop: "toolUse" },
+      { op: "result", toolId: "b1", text: "two" },
+      { op: "turn" },
+      { op: "tick" },
+    ]);
+    const freshLines = driver.dump(fresh).lines;
+    const standalone = freshLines.findIndex((l) => /^\s*▸\d+ thinking\b/.test(l));
+    const prose = freshLines.findIndex((l) => l.includes("PROSE AFTER OWN TOOL"));
+    const laterHeader = freshLines.findIndex((l) => l.includes("bash"));
+    check("fresh owner-below row keeps its standalone thinking",
+      standalone >= 0 && prose > standalone && laterHeader > prose &&
+        !freshLines[laterHeader].includes("thinking"), freshLines.join("\n"));
+  }
+
+  // R7c. Prose BEFORE a thinking in the same row is still a segment
+  // boundary. Attaching backward would put that thinking above prose that
+  // actually came first (Pi renders content in order), so it stands alone
+  // below the prose instead.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "tool", id: "a", toolId: "a1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "a", stop: "toolUse" },
+      { op: "result", toolId: "a1", text: "one" },
+      { op: "turn" },
+      { op: "tick" },
+      { op: "start", id: "b" },
+      { op: "text", id: "b", text: "PROSE FIRST" },
+      { op: "thinking", id: "b", text: "THINK AFTER PROSE" },
+      { op: "end", id: "b", stop: "stop" },
+      { op: "tick" },
+    ]);
+    const lines = driver.dump(world).lines;
+    const header = lines.findIndex((l) => l.includes("bash"));
+    const prose = lines.findIndex((l) => l.includes("PROSE FIRST"));
+    const standalone = lines.findIndex((l) => /^\s*▸\d+ thinking\b/.test(l));
+    check("thinking after prose does not join the block above it",
+      header >= 0 && !lines[header].includes("thinking"), lines.join("\n"));
+    check("thinking after prose stands below that prose",
+      standalone > prose && prose > header, lines.join("\n"));
+  }
+
+  // R7d. The same ordering rule when the row owns a tool: tool call, then
+  // prose, then thinking. The run block sits above the row, so detaching
+  // the thinking would show it above prose that came before it.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "tool", id: "a", toolId: "a1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "a", stop: "toolUse" },
+      { op: "result", toolId: "a1", text: "one" },
+      { op: "turn" },
+      { op: "tick" },
+      { op: "start", id: "b" },
+      { op: "tool", id: "b", toolId: "b1", name: "bash", args: { command: "echo two" } },
+      { op: "text", id: "b", text: "PROSE BEFORE THINKING" },
+      { op: "thinking", id: "b", text: "THINK AFTER OWN PROSE" },
+      { op: "end", id: "b", stop: "toolUse" },
+      { op: "result", toolId: "b1", text: "two" },
+      { op: "turn" },
+      { op: "tick" },
+    ]);
+    const lines = driver.dump(world).lines;
+    const header = lines.findIndex((l) => l.includes("bash"));
+    const prose = lines.findIndex((l) => l.includes("PROSE BEFORE THINKING"));
+    const standalone = lines.findIndex((l) => /^\s*▸\d+ thinking\b/.test(l));
+    check("thinking after own prose stays out of the block above it",
+      header >= 0 && !lines[header].includes("thinking"), lines.join("\n"));
+    check("thinking after own prose stands below that prose",
+      standalone > prose && prose > header, lines.join("\n"));
+  }
+
   // R8. live and restore must agree for the same transcript. This is the
   // invariant the false reports kept breaking: a rule applied on one path
   // (live attach) but not the other (history re-plan) shows up as extra
@@ -461,6 +581,43 @@ const loadFixture = (name) =>
     await driver.restore(restored, world.entries);
     check("live streaming thinking matches restore", settled === driver.dump(restored).lines.join("\n"),
       `--- live ---\n${settled}\n--- restore ---\n${driver.dump(restored).lines.join("\n")}`);
+  }
+
+  // R14b. Expanding a still-streaming thinking preview keeps following the
+  // live text. The item's own `text` field was also used as the Markdown
+  // cache's `text`, so the cache always matched and the expanded view froze
+  // at the text that was present when it was clicked.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "tool", id: "a", toolId: "a1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "a", stop: "toolUse" },
+      { op: "result", toolId: "a1", text: "one" },
+      { op: "tick" },
+      { op: "start", id: "b" },
+      { op: "thinking", id: "b", text: "LIVE-HEAD " },
+      { op: "tick" },
+    ]);
+    const comp = driver.openRun(world, "a1");
+    const plain = (lines) => lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
+    const opened = plain(comp.render(100));
+    const previewY = opened.findIndex((l) => l.includes("LIVE-HEAD"));
+    check("streaming thinking preview is clickable", previewY >= 0, opened.join("\n"));
+    comp.children[previewY]?.onMouse?.({ type: "click", button: "left", x: 2, y: previewY, width: 100, height: 60 });
+    const afterClick = driver.dump(world).lines;
+    check("clicking opens the streaming thinking text",
+      afterClick.some((l) => l.includes("LIVE-HEAD") && !/\d\.\dk/.test(l)), afterClick.join("\n"));
+    await driver.runLive(world, [
+      { op: "thinking", id: "b", text: "LIVE-TAIL-MARKER" },
+      { op: "tick" },
+    ]);
+    const after = driver.dump(world).lines.join("\n");
+    const tailLine = after.split("\n").find((l) => l.includes("LIVE-TAIL-MARKER"));
+    check("expanded streaming thinking follows the stream",
+      tailLine !== undefined && !/\d\.\dk/.test(tailLine), after);
   }
 
   // R15. A streaming mixed row (thinking then its own prose) must NOT be

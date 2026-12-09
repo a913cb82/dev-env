@@ -103,7 +103,7 @@ import {
   wrappedToolNames,
 } from "./rows.js";
 export { resetRowsState };
-import { isHiddenThinking } from "./settings.js";
+import { currentColumns, isHiddenThinking, liveOutputPad } from "./settings.js";
 import {
   applyPlannedRuns,
   armHistoryPhase,
@@ -131,7 +131,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 107;
+const COLLAPSE_REVISION = 110;
 
 
 const WRAP_SLOT = "__collapseWrapTool";
@@ -215,6 +215,17 @@ function breatheStatus(): string {
 }
 let collapseSawUI = false;
 let collapseLastHidden: boolean | undefined;
+/** Poll state: a full detach/wrap/label pass only when something changed
+ *  (visibility, width, pad, a live thinking) or every 5th tick as a safety
+ *  net. The old tick walked the whole tree every second even when idle. */
+let collapseLastCols: number | undefined;
+let collapseLastPad: number | undefined;
+let collapseTickCount = 0;
+/** A session start mounts a fresh tree; the next few ticks must heal it
+ *  even if width/pad/visibility happen to match the previous world. One
+ *  pass is not enough: detach first vetoes on the stock label, relabel
+ *  writes ours, and the next pass lands the detach. */
+let collapseFullPassesLeft = 0;
 
 /** History groups waiting for the post-start render (startup resume only).
  *
@@ -273,21 +284,42 @@ function settlePendingHistoryPlan(): boolean {
   }
 }
 
-/** One poll tick: if the thinking-visibility setting flipped since the last
- *  tick, invalidate every known tool so it re-renders in the other mode. */
+/** Ask the next poll(s) to run the full healing pass. Events that mount or
+ *  settle rows can leave work that needs the label -> detach convergence
+ *  order; idle ticks then stay cheap. */
+function requestHealingPasses(count = 2): void {
+  collapseFullPassesLeft = Math.max(collapseFullPassesLeft, count);
+}
+
+/** One poll tick: heal the tree when something changed (or every 5th tick
+ *  as a safety net), and poke every known tool when thinking visibility
+ *  flips. */
 function collapseTick(pi: ExtensionAPI): void {
   try {
     if (!collapseSawUI) return;
     // Startup resume renders history after session_start: merge the
     // deferred plan first so the wrap pass below sees final ownership.
-    settlePendingHistoryPlan();
-    detachPass(pi);
-    wrappingPass(pi);
-    // Also on the poll: a resize changes the label width, and reconcile is
-    // idempotent per row (message + width + pad), so this relabels exactly
-    // the rows whose label no longer fits.
-    reconcileThinkingLabels(pi);
+    const settledHistory = settlePendingHistoryPlan();
     const hidden = (pi?.getSettings?.()?.hideThinkingBlock ?? false) === true;
+    const cols = currentColumns();
+    const pad = liveOutputPad(pi);
+    collapseTickCount++;
+    const fullPass = collapseFullPassesLeft > 0 || settledHistory || pendingHistoryPlan !== undefined ||
+      hidden !== collapseLastHidden ||
+      cols !== collapseLastCols ||
+      pad !== collapseLastPad ||
+      liveThinkingRunIds().length > 0 ||
+      collapseTickCount % 5 === 0;
+    if (fullPass) {
+      if (collapseFullPassesLeft > 0) collapseFullPassesLeft--;
+      detachPass(pi);
+      wrappingPass(pi);
+      // Reconcile is idempotent per row (message + width + pad), so this
+      // relabels exactly the rows whose label no longer fits.
+      reconcileThinkingLabels(pi);
+    }
+    collapseLastCols = cols;
+    collapseLastPad = pad;
     if (collapseLastHidden === undefined || hidden === collapseLastHidden) {
       collapseLastHidden = hidden;
       return;
@@ -391,6 +423,10 @@ export default function (pi: ExtensionAPI) {
       collapseUi = undefined;
       collapseSawUI = false;
       collapseLastHidden = undefined;
+      collapseLastCols = undefined;
+      collapseLastPad = undefined;
+      collapseTickCount = 0;
+      collapseFullPassesLeft = 0;
       pendingHistoryPlan = undefined;
       pendingHistoryIds = undefined;
       setThemeProvider(undefined);
@@ -449,8 +485,9 @@ export default function (pi: ExtensionAPI) {
   // not join the previous run's trace (its row would teleport). Boundaries:
   // turn/message ends, non-assistant messages, foreign tools, user bash,
   // compaction, and session start (which also drops dead registrations).
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     try {
+      collapseFullPassesLeft = 3;
       noteTheme(ctx);
       clearCollapsePokes();
       if (ctx.hasUI) collapseSawUI = true;
@@ -486,8 +523,14 @@ export default function (pi: ExtensionAPI) {
       // Keep every toolCall id in the branch, not merely the timed ones:
       // a history rebuild usually carries no timestamps, and pruning by
       // timings would delete rows that are still on screen. An empty entry
-      // list is the pre-render resume window, not proof the branch is empty.
-      if (entries.length > 0) pruneTrace(branchToolIds(entries));
+      // list with an event reason proves `/new` or a genuinely empty branch;
+      // only a reason-less mock keeps the old pre-render window behavior.
+      // Prune an empty branch too: `/new` has no entries, and the old
+      // session's registry must not survive. Tests/mocks sometimes provide
+      // no reason and an empty manager; only a real event (or a non-empty
+      // branch) proves the branch is empty.
+      const reason = (event as { reason?: unknown } | undefined)?.reason;
+      if (entries.length > 0 || typeof reason === "string") pruneTrace(branchToolIds(entries));
       if (traceEntries.size === 0 && groups.some((group) => group.length > 0)) {
         armHistoryPhase("session-start-restore");
         pendingHistoryPlan = groups;
@@ -527,6 +570,7 @@ export default function (pi: ExtensionAPI) {
   };
   pi.on("message_start", (event, ctx) => {
     noteTheme(ctx);
+    requestHealingPasses(1);
     traceOnMessageStart(event);
     reconcileRows();
     // Shadow the new row before its first content lands: otherwise its
@@ -552,12 +596,14 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("message_end", (_event, ctx) => {
     noteTheme(ctx);
+    requestHealingPasses();
     reconcileRows();
     detachPass(pi);
     wrappingPass(pi);
   });
   pi.on("tool_execution_start", (event, ctx) => {
     noteTheme(ctx);
+    requestHealingPasses();
     traceOnToolExecutionStart(event, isOwnTool);
     // The tool component now exists: a live thinking anchored to the
     // previous run can move under its own message's first tool.
@@ -568,6 +614,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("turn_end", (_event, ctx) => {
     noteTheme(ctx);
+    requestHealingPasses();
     reconcileRows();
     detachPass(pi);
     wrappingPass(pi);
@@ -583,7 +630,23 @@ export default function (pi: ExtensionAPI) {
     traceBoundary("user-bash");
   });
   // Anything that rebuilds the transcript from history arms the history pass.
-  pi.on("session_compact", () => armHistoryPhase("session-compact"));
+  pi.on("session_compact", (_event, ctx) => {
+    armHistoryPhase("session-compact");
+    // Compaction replaces the transcript with a summary + kept entries and
+    // clears chatContainer. Without this prune, every compacted-away
+    // entry's args/results/thinking text (and its owner component) lived
+    // until the next session start. The context is already final here;
+    // the UI rebuild follows on compaction_end.
+    try {
+      const entries = sessionContextEntries(ctx?.sessionManager);
+      if (entries.length > 0) {
+        pruneTrace(branchToolIds(entries));
+        pruneDetachState(new Set(traceRuns.keys()));
+      }
+    } catch {
+      // Cosmetic only: a missed prune retains memory, never breaks a render.
+    }
+  });
   pi.on("session_before_switch", () => armHistoryPhase("session-switch"));
   pi.on("session_before_fork", () => armHistoryPhase("session-fork"));
   pi.on("session_before_tree", () => armHistoryPhase("session-tree"));

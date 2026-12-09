@@ -108,6 +108,42 @@ export function thinkingMarkdown(text: string, pad: number, theme: Theme): Compo
   }
 }
 
+/** Reusable slot for one expanded thinking block. Pi's Markdown render cache
+ *  is per instance; constructing a new Markdown every frame re-parsed up to
+ *  50KB of text (~4ms+). Callers keep one slot per row/item. */
+export interface MarkdownSlot {
+  component?: Component;
+  text?: string;
+  pad?: number;
+  theme?: Theme;
+}
+
+/** Return the slot's Markdown, updating its text in place when only the text
+ *  changed. Recreates on pad/theme changes (both are baked into the theme
+ *  closures and the renderer's indentation). */
+export function cachedThinkingMarkdown(
+  slot: MarkdownSlot,
+  text: string,
+  pad: number,
+  theme: Theme,
+): Component {
+  const settable = slot.component as (Component & { setText?: (value: string) => void }) | undefined;
+  if (slot.component && slot.pad === pad && slot.theme === theme) {
+    if (slot.text !== text) {
+      slot.text = text;
+      if (typeof settable?.setText === "function") settable.setText(text);
+      else slot.component = thinkingMarkdown(text, pad, theme);
+    }
+    return slot.component;
+  }
+  const component = thinkingMarkdown(text, pad, theme);
+  slot.component = component;
+  slot.text = text;
+  slot.pad = pad;
+  slot.theme = theme;
+  return component;
+}
+
 /** Single collapsed row: styled summary left, char count right-aligned.
  *  Fills to width-outputPad, not width: thinking rows are indented by
  *  Pi's outputPad, so their counts end at W-pad — ending tool rows there

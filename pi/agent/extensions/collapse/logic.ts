@@ -398,6 +398,25 @@ export function readLineParts(args: {
   return { dir, base, range: formatLineRange(args?.offset, args?.limit) };
 }
 
+/** Per-value cap for the expanded fallback cell. Opening a row is an
+ *  explicit request for its content, but a multi-megabyte foreign argument
+ *  must not freeze the renderer or allocate its whole JSON form. */
+const FALLBACK_VALUE_CHARS = 4096;
+
+/** Stringify a value without letting a huge/circular value throw or
+ *  allocate without bound. */
+function boundedJson(value: unknown, pretty: boolean): string {
+  try {
+    const text = JSON.stringify(value, null, pretty ? 2 : 0);
+    if (text === undefined) return String(value);
+    return text.length > FALLBACK_VALUE_CHARS
+      ? `${text.slice(0, FALLBACK_VALUE_CHARS)}…`
+      : text;
+  } catch {
+    return String(value);
+  }
+}
+
 /** Arguments as Pi's fallback call renderer shows them: one `key=value` line
  *  when collapsed (capped like Pi, at 100 chars), one `key: value` per line
  *  when expanded. Bounded: a megabyte argument costs its head only. */
@@ -409,14 +428,20 @@ export function fallbackArgsText(args: unknown, expanded: boolean, maxChars = 10
   if (entries.length === 0) return "";
   if (expanded) {
     return entries.map(([key, value]) => {
-      const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
+      const text = typeof value === "string"
+        ? (value.length > FALLBACK_VALUE_CHARS
+          ? `${value.slice(0, FALLBACK_VALUE_CHARS)}…`
+          : value)
+        : boundedJson(value, true);
       return `  ${key}: ${text.replace(/\t/g, "   ").replace(/\r/g, "").split("\n").join("\n    ")}`;
     }).join("\n");
   }
   const pairs = entries.map(([key, value]) => {
-    // Stringify the head of a long string instead of a megabyte of it.
-    const shown = JSON.stringify(typeof value === "string" ? value.slice(0, 256) : value);
-    return `${key}=${shown ?? String(value)}`;
+    // Stringify the head of a long string/array instead of a megabyte of it.
+    const shown = typeof value === "string"
+      ? JSON.stringify(value.slice(0, 256))
+      : boundedJson(value, false);
+    return `${key}=${shown}`;
   }).join(" ");
   return pairs.length > maxChars ? `${pairs.slice(0, maxChars - 3)}...` : pairs;
 }
@@ -424,9 +449,24 @@ export function fallbackArgsText(args: unknown, expanded: boolean, maxChars = 10
 /** The first lines of a result and how many are left: Pi previews ten lines
  *  until the cell is expanded. */
 export function previewLines(text: string, expanded: boolean, limit = 10): { lines: string[]; remaining: number } {
-  const all = text.split("\n");
-  const lines = expanded ? all : all.slice(0, limit);
-  return { lines, remaining: all.length - lines.length };
+  if (expanded) {
+    const all = text.split("\n");
+    return { lines: all, remaining: 0 };
+  }
+  // Collapsed: count newlines once, but allocate only the previewed lines.
+  // `split("\n")` on a multi-megabyte result allocated thousands of
+  // strings just to show ten.
+  let total = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) total++;
+  const lines: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length && lines.length < limit; i++) {
+    if (text.charCodeAt(i) !== 10) continue;
+    lines.push(text.slice(start, i));
+    start = i + 1;
+  }
+  if (lines.length < limit && start <= text.length) lines.push(text.slice(start));
+  return { lines, remaining: Math.max(0, total - lines.length) };
 }
 
 /** True when the message carries at least one non-blank thinking block.
@@ -789,6 +829,7 @@ export function planToolRuns(
   isOwnTool: (name: string) => boolean,
 ): string[][] {
   const groups: string[][] = [];
+  const seenIds = new Set<string>();
   let current: string[] = [];
   const boundary = () => {
     if (current.length > 0) groups.push(current);
@@ -847,8 +888,14 @@ export function planToolRuns(
         const id = typeof part.id === "string" && part.id ? part.id : undefined;
         const name = typeof part.name === "string" ? part.name : "";
         if (id && isOwnTool(name)) {
-          current.push(id);
-          seenTool = true;
+          // A rebuilt/forked branch can repeat a toolCall id. One entry can
+          // name only one run; placing it twice made two run arrays own the
+          // same row and the earlier header paint without it.
+          if (!seenIds.has(id)) {
+            seenIds.add(id);
+            current.push(id);
+            seenTool = true;
+          }
         } else if (id) {
           // Foreign tools render their own stock block: rows never span it.
           boundary();
@@ -978,8 +1025,11 @@ export function isSafeToDetach(
 /** Strip SGR color codes plus OSC hyperlink sequences. Rows carry both. */
 export function stripAnsi(line: string): string {
   return String(line ?? "")
+    // OSC (including ST-terminated) and the full CSI parameter/intermediate
+    // grammar: the old `[0-9;]*` pattern left `\x1b[?25l`-style sequences
+    // in labels and made them look like content.
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 }
 
 /** Partial-detach predicate: the thinking children of a MIXED message

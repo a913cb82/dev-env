@@ -2143,7 +2143,9 @@ function clickFirstRow(comp) {
     // P1: completed mixed message with our label: kid goes, prose stays.
     const msgP1 = { role: "assistant", content: [text("hello"), think("plan p1"), tool("hp")], stopReason: "toolUse" };
     const m1 = mkMixedRow(msgP1, "\u2026plan p1 0.1k");
-    const chat = { children: [{ toolCallId: "hp" }, m1.row],
+    // Pi mounts the assistant row first, then its tool components; that
+    // order decides whether the run block sits above or below the row.
+    const chat = { children: [m1.row, { toolCallId: "hp" }],
       removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); } };
     mod.captureWalkerTui({ children: [chat] });
     const r1 = detach.detachPass(piX);
@@ -2684,6 +2686,16 @@ function clickFirstRow(comp) {
     check("displayed y=1 reaches content row 1", fake.handleMouse({ y: 1 }) === "hit1", String(fake.handleMouse({ y: 1 })));
     check("above-block click hits nothing", fake.handleMouse({ y: -1 }) === undefined, String(fake.handleMouse({ y: -1 })));
     check("below-block click hits nothing", fake.handleMouse({ y: 2 }) === undefined, String(fake.handleMouse({ y: 2 })));
+    // A visibility toggle keeps the blank in visible mode: the click shadow
+    // must follow what the last render did, not re-base unconditionally.
+    fake.render(100);
+    piW._hidden = false;
+    fake.render(100);
+    check("visible-mode click keeps stock y", fake.handleMouse({ y: 0 }) === undefined, String(fake.handleMouse({ y: 0 })));
+    check("visible-mode click row 0 still hits", fake.handleMouse({ y: 1 }) === "hit0", String(fake.handleMouse({ y: 1 })));
+    piW._hidden = true;
+    fake.render(100);
+    check("hidden-mode click re-bases again", fake.handleMouse({ y: 0 }) === "hit0", String(fake.handleMouse({ y: 0 })));
   }
 
   // 36. only the run owner is ever wrapped
@@ -3660,6 +3672,66 @@ function clickFirstRow(comp) {
   }
 
   {
+    // A message with thinking -> prose -> thinking renders two hidden-label
+    // lines; Pi repeats the same label on both. Rail every one.
+    const multi = {
+      lastMessage: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          { type: "thinking", thinking: "first thought" },
+          { type: "text", text: "visible prose" },
+          { type: "thinking", thinking: "second thought" },
+        ],
+      },
+      hiddenThinkingLabel: "",
+      isStreaming: false,
+      outputPad: 1,
+      contentContainer: { children: [] },
+      setHiddenThinkingLabel(label) { multi.hiddenThinkingLabel = label; },
+      updateContent() {},
+      render() {
+        const labelLine = " " + STYLE + multi.hiddenThinkingLabel + RESET;
+        return ["", labelLine, labelLine];
+      },
+    };
+    const module = await fresh([multi]);
+    module.reconcileThinkingLabels(pi);
+    const lines = multi.render(100);
+    check("both hidden-label lines get the rail",
+      plainText(lines[1]).startsWith("▏") && plainText(lines[2]).startsWith("▏"),
+      JSON.stringify(lines.map(plainText)));
+  }
+
+  {
+    // Resuming an already-complete thinking row must not read its message
+    // AGE as the thinking duration (45m-old message showed `45m0s`).
+    const oldMessage = {
+      role: "assistant",
+      stopReason: "stop",
+      timestamp: Date.now() - 45 * 60 * 1000,
+      content: [{ type: "thinking", thinking: "an old thought" }],
+    };
+    const oldRow = {
+      lastMessage: oldMessage,
+      hiddenThinkingLabel: "",
+      isStreaming: false,
+      outputPad: 1,
+      contentContainer: { children: [] },
+      setHiddenThinkingLabel(label) { oldRow.hiddenThinkingLabel = label; },
+      updateContent() {},
+      render() { return ["", " " + STYLE + oldRow.hiddenThinkingLabel + RESET]; },
+    };
+    const module = await fresh([oldRow]);
+    module.setStandaloneThinking(oldMessage, true);
+    module.reconcileThinkingLabels(pi);
+    const lines = oldRow.render(100);
+    check("resumed completed thinking shows no message age",
+      !lines.join("").includes("45m") && lines.join("").includes("thinking"),
+      JSON.stringify(lines.map(plainText)));
+  }
+
+  {
     // pad 2: rail in the first cell, one pad cell left, label on column 3.
     const row = rowOf({ pad: 2 });
     const module = await fresh([row]);
@@ -4384,6 +4456,31 @@ function clickFirstRow(comp) {
 }
 
 // ---------------------------------------------------------------------------
+// 83a-2. Nested argument + same-length result changes are still changes.
+// argsSignature used to size only TOP-LEVEL strings, so an `edit` (strings
+// nested in edits[]) serialized 200KB on every delta; once a top-level string
+// exceeded the budget, a nested change was never noticed either.
+// traceSync used to compare results only by hasResult, so a partial result
+// that changed text without changing length never repainted.
+// ---------------------------------------------------------------------------
+{
+  const traceLib = await jiti.import(path.join(HERE, "trace.js"));
+  const large = "a".repeat(5000);
+  const e = traceLib.traceUpsert("edit", "sig-nested", { name: "edit" });
+  check("first nested args sync is a change",
+    traceLib.traceSync(e, { content: large, edits: [{ oldText: "x", newText: "y" }] }, { argsComplete: true }) === true);
+  check("nested argument change is detected",
+    traceLib.traceSync(e, { content: large, edits: [{ oldText: "x", newText: "z" }] }, { argsComplete: true }) === true);
+  const r = traceLib.traceUpsert("bash", "sig-result", { name: "bash" });
+  check("first result is a change",
+    traceLib.traceSync(r, { command: "x" }, { isPartial: true }, 1, { content: [{ type: "text", text: "abc" }] }) === true);
+  check("same-length result text change is detected",
+    traceLib.traceSync(r, { command: "x" }, { isPartial: true }, 1, { content: [{ type: "text", text: "abd" }] }) === true);
+  check("identical result content is not a change",
+    traceLib.traceSync(r, { command: "x" }, { isPartial: true }, 1, { content: [{ type: "text", text: "abd" }] }) === false);
+}
+
+// ---------------------------------------------------------------------------
 // 83b. Every row in a multi-tool run shows its OWN duration. The opened-row
 // renderer receives the run owner's context (which carries the FIRST tool's
 // durationMs); copying that context wholesale made every row say the first
@@ -5049,6 +5146,151 @@ function clickFirstRow(comp) {
     check("post-re-plan click opens the live run", comp.children.length >= 2, String(comp.children.length));
     const lines = comp.render(100).map(plainText);
     check("post-re-plan open view has rows", lines.some((l) => l.includes("Collapse")), JSON.stringify(lines));
+  }
+
+  // 98b. A change in one run must not repaint an unrelated settled run.
+  // Regression: the paint signature carried the global trace revision, so
+  // every streaming delta repainted every run in the transcript.
+  {
+    const mod = await reuseIndex();
+    mod.resetTraceState();
+    const piI = createMockPi();
+    (mod.default ?? mod)(piI);
+    const read = piI.tools.get("read");
+    const base = {
+      invalidate() {},
+      lastComponent: undefined,
+      cwd: "/repo",
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      showImages: true,
+      isError: false,
+    };
+    const stateA = {};
+    const stateB = {};
+    const ctxA = { ...base, args: { path: "/a" }, toolCallId: "iso-a", state: stateA };
+    const ctxB = { ...base, args: { path: "/b" }, toolCallId: "iso-b", state: stateB };
+    const compA = read.renderCall(ctxA.args, theme, ctxA);
+    read.renderCall(ctxB.args, theme, ctxB);
+    mod.applyPlannedRuns([["iso-a"], ["iso-b"]]);
+    check("repaint fixture has two runs",
+      mod.traceEntries.get("iso-a").runId !== mod.traceEntries.get("iso-b").runId,
+      `${mod.traceEntries.get("iso-a").runId}/${mod.traceEntries.get("iso-b").runId}`);
+    compA.render(100);
+    const compB = stateB.collapseTrace;
+    compB.render(100);
+    const before = compA.children[0];
+    read.renderResult(textResult(20), { expanded: false, isPartial: false }, theme, ctxB);
+    compA.render(100);
+    check("unrelated settled run is not repainted", compA.children[0] === before,
+      `${compA.children.length} children`);
+  }
+
+  // 98c. Compaction prunes rows that are no longer in the context. Without
+  // this, every compacted-away entry kept its args/results/thinking text
+  // (and the old UI components stayed reachable) for the process lifetime.
+  {
+    const mod = await reuseIndex();
+    mod.resetTraceState();
+    const piC = createMockPi();
+    (mod.default ?? mod)(piC);
+    const read = piC.tools.get("read");
+    const ctxBase = {
+      invalidate() {},
+      lastComponent: undefined,
+      cwd: "/repo",
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      showImages: true,
+      isError: false,
+    };
+    read.renderCall({ path: "/old" }, theme, { ...ctxBase, args: { path: "/old" }, toolCallId: "cmp-old", state: {} });
+    read.renderCall({ path: "/keep" }, theme, { ...ctxBase, args: { path: "/keep" }, toolCallId: "cmp-keep", state: {} });
+    const keep = {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "cmp-keep", name: "read", arguments: { path: "/keep" } }],
+      },
+    };
+    const handler = (piC.handlers.get("session_compact") ?? [])[0];
+    check("session_compact handler registered", typeof handler === "function");
+    handler({}, { sessionManager: { buildContextEntries: () => [keep] } });
+    check("compaction drops rows outside the context", !mod.traceEntries.has("cmp-old"),
+      [...mod.traceEntries.keys()].join(","));
+    check("compaction keeps rows still in the context", mod.traceEntries.has("cmp-keep"),
+      [...mod.traceEntries.keys()].join(","));
+  }
+
+  // 98d. `/new` has no context entries. It must prune the previous
+  // session's registry instead of treating "empty" as the pre-render resume
+  // window (which leaked args/thinking text and merged next history).
+  {
+    const mod = await reuseIndex();
+    mod.resetTraceState();
+    const piN = createMockPi();
+    (mod.default ?? mod)(piN);
+    const read = piN.tools.get("read");
+    read.renderCall({ path: "/old-session" }, theme, {
+      args: { path: "/old-session" }, toolCallId: "new-old", invalidate() {},
+      lastComponent: undefined, state: {}, cwd: "/repo", executionStarted: true,
+      argsComplete: true, isPartial: false, expanded: false, showImages: true, isError: false,
+    });
+    check("new-session fixture has a row", mod.traceEntries.has("new-old"));
+    const start = (piN.handlers.get("session_start") ?? [])[0];
+    start({ reason: "new" }, {
+      hasUI: false,
+      sessionManager: { buildContextEntries: () => [], getEntries: () => [] },
+    });
+    check("empty /new branch prunes the old registry", !mod.traceEntries.has("new-old"),
+      [...mod.traceEntries.keys()].join(","));
+  }
+
+  // 98e. If Pi renames thinkingVisibilityOverrides, detach must fail closed:
+  // an unknown override map could hide a thinking the user expanded.
+  {
+    const mod = await reuseIndex();
+    mod.resetTraceState();
+    const piV = createMockPi();
+    (mod.default ?? mod)(piV);
+    const bash = piV.tools.get("bash");
+    const base = { invalidate() {}, lastComponent: undefined, cwd: "/repo",
+      executionStarted: true, argsComplete: true, isPartial: false, expanded: false,
+      showImages: true, isError: false };
+    bash.renderCall({ command: "echo x" }, theme, {
+      ...base, args: { command: "echo x" }, toolCallId: "ov1", state: {},
+    });
+    const message = {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "secret" },
+        { type: "toolCall", id: "ov1", name: "bash", arguments: {} },
+      ],
+      stopReason: "toolUse",
+    };
+    const row = {
+      constructor: { name: "AssistantMessageComponent" },
+      lastMessage: message,
+      hiddenThinkingLabel: "secret",
+      updateContent() {},
+      setHiddenThinkingLabel(label) { row.hiddenThinkingLabel = label; },
+    };
+    const chat = {
+      children: [row, { toolCallId: "ov1" }],
+      removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    };
+    mod.captureWalkerTui({ children: [chat] });
+    const result = mod.detachPass(piV, {
+      getEntries: () => [{ id: "m1", type: "message", message }],
+    });
+    check("missing override map fails closed", result.detached === 0 && result.reasons.unsafe >= 1,
+      JSON.stringify(result));
+    check("fail-closed leaves the row mounted", chat.children.includes(row),
+      String(chat.children.length));
   }
 
   // 99. A row's first render must not clobber its standalone label.
