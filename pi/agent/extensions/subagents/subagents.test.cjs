@@ -429,10 +429,14 @@ function check(name, cond, extra) {
 		check("prune removes sidecars of pruned runs", !after.some((f) => f.startsWith("old-")), after.join(","));
 		registry.markFooterDismissed(pruneDir, { runId: "recent" }, "viewer-9", "key-9");
 		fs.writeFileSync(path.join(registry.registryDir(pruneDir), "ghost-run.legacy.footerDismissed.viewer-9"), "key-x\n");
+		registry.markMeshOffline(pruneDir, "recent", "EADDRINUSE", 1);
+		registry.markMeshOffline(pruneDir, "ghost-offline", "EADDRINUSE", 1);
 		registry.pruneRecords(pruneDir, { olderThanMs: 14 * 24 * 3600 * 1000, keepMinimum: 10, undeliveredAfterMs: 90 * 24 * 3600 * 1000, undeliveredKeep: 500, now: Date.now() });
 		const afterDismiss = runsFiles();
 		check("prune sweeps orphan dismissal sidecars", !afterDismiss.some((f) => f.startsWith("ghost-run")), afterDismiss.join(","));
 		check("prune keeps dismissal sidecars of live runs", afterDismiss.some((f) => f.startsWith("recent.") && f.includes(".footerDismissed.")), afterDismiss.join(","));
+		check("prune sweeps orphan mesh-offline markers", !afterDismiss.some((f) => f.startsWith("ghost-offline")), afterDismiss.join(","));
+		check("prune keeps mesh-offline markers of live runs", afterDismiss.includes("recent.mesh-offline"), afterDismiss.join(","));
 		check("prune with empty options keeps everything young", registry.pruneRecords(pruneDir, { olderThanMs: 14 * 24 * 3600 * 1000, keepMinimum: 10, undeliveredAfterMs: 90 * 24 * 3600 * 1000, undeliveredKeep: 500, now: Date.now() }).pruned.length === 0);
 		// keepMinimum protects even ancient records when nothing is young.
 		// kept counts both delivered and undelivered retained (recent + undelivered).
@@ -1680,6 +1684,26 @@ function check(name, cond, extra) {
 	check("tool cleared after end", rec.currentTool === undefined, String(rec.currentTool));
 	check("final text", state.finalText === "hello done", state.finalText);
 	check("usage summed", rec.usage.input === 10 && rec.usage.cost === 0.001, JSON.stringify(rec.usage));
+	const badUsage = mk("bad-usage", "root", { status: "starting" });
+	events.applyChildEvent(badUsage, { finalText: "" }, { type: "agent_start" });
+	events.applyChildEvent(badUsage, { finalText: "" }, {
+		type: "message_end",
+		message: {
+			role: "assistant", content: [], provider: "p", model: "m", stopReason: "stop",
+			usage: { input: Infinity, output: NaN, cacheRead: "5", cacheWrite: -3, totalTokens: 1e309, cost: { total: Infinity } },
+		},
+	});
+	check("malformed usage numbers are ignored",
+		Object.values(badUsage.usage).every((value) => value === 0),
+		JSON.stringify(badUsage.usage));
+	events.applyChildEvent(badUsage, { finalText: "" }, {
+		type: "message_end",
+		message: {
+			role: "assistant", content: [], provider: "p", model: "m", stopReason: "stop",
+			usage: { input: 2, output: 1, cacheRead: 1, cacheWrite: 1, totalTokens: 5, cost: 0.5 },
+		},
+	});
+	check("numeric direct cost is counted", badUsage.usage.cost === 0.5 && badUsage.usage.input === 2, JSON.stringify(badUsage.usage));
 	check("agent_end keeps the working status", rec.status === "thinking" && rec.activity === "finishing", `${rec.status} / ${rec.activity}`);
 	// No idle flash on the way to terminal: settling lands straight from
 	// working. Genuine between-turns parking is marked at agent_settled,

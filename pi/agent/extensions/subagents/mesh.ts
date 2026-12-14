@@ -72,7 +72,7 @@ function isSocketConnectable(socketPath: string, timeoutMs: number): Promise<boo
 		}, timeoutMs);
 		const socket = createConnection(socketPath);
 		socket.on("connect", () => { clearTimeout(timer); finish(true); try { socket.destroy(); } catch { /* closing */ } });
-		socket.on("error", () => { clearTimeout(timer); finish(false); });
+		socket.on("error", () => { clearTimeout(timer); finish(false); socket.destroy(); });
 	});
 }
 
@@ -134,11 +134,13 @@ export function waitForMeshSocket(socketDir: string, runId: string, options: Mes
 	const socketPath = meshSocketPath(socketDir, runId);
 	return new Promise<void>((resolve, reject) => {
 		let finished = false;
+		let onAbort: (() => void) | undefined;
 		const finish = (error?: Error) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
-		clearInterval(poller);
+			clearInterval(poller);
+			if (onAbort) options.signal?.removeEventListener("abort", onAbort);
 			if (error) reject(error);
 			else resolve();
 		};
@@ -152,7 +154,10 @@ export function waitForMeshSocket(socketDir: string, runId: string, options: Mes
 		const poller = setInterval(tryConnect, intervalMs);
 		if (options.signal) {
 			if (options.signal.aborted) finish(new Error("wait for subagent socket was aborted"));
-			else options.signal.addEventListener("abort", () => finish(new Error("wait for subagent socket was aborted")), { once: true });
+			else {
+				onAbort = () => finish(new Error("wait for subagent socket was aborted"));
+				options.signal.addEventListener("abort", onAbort, { once: true });
+			}
 		}
 		tryConnect();
 	});
@@ -200,11 +205,6 @@ export function startMeshServer(options: MeshServerOptions): Promise<MeshServer>
 		};
 		socket.on("data", (chunk: string) => {
 			buffer += chunk;
-			if (buffer.length > maxLineChars + 1) {
-				fail(`frame exceeds ${maxLineChars} character limit`);
-				buffer = "";
-				return;
-			}
 			let newline = buffer.indexOf("\n");
 			while (newline >= 0) {
 				const line = buffer.slice(0, newline);
@@ -243,6 +243,11 @@ export function startMeshServer(options: MeshServerOptions): Promise<MeshServer>
 					}
 				}
 				newline = buffer.indexOf("\n");
+			}
+			// Only an unterminated remainder is bounded by the per-frame limit.
+			if (buffer.length > maxLineChars) {
+				fail(`frame exceeds ${maxLineChars} character limit`);
+				buffer = "";
 			}
 		});
 		socket.on("error", () => { /* per-connection noise */ });
@@ -364,6 +369,15 @@ export function sendMeshMessage(options: MeshSendOptions): Promise<void> {
 	const maxLineChars = Math.max(1, options.maxLineChars ?? DEFAULT_MESH_MAX_LINE_CHARS);
 	const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_MESH_ACK_TIMEOUT_MS);
 	const socketPath = meshSocketPath(options.socketDir, options.toRunId);
+	// Snapshot the socket file identity so a failed connect only removes the
+	// stale file it actually probed, never a freshly rebound peer's socket.
+	let probedFile: { dev: number; ino: number; birthtimeMs: number } | undefined;
+	try {
+		const stats = statSync(socketPath);
+		probedFile = { dev: stats.dev, ino: stats.ino, birthtimeMs: stats.birthtimeMs };
+	} catch {
+		// Absent already: nothing to clean up.
+	}
 	const frame = JSON.stringify({
 		v: MESH_PROTOCOL_VERSION,
 		type: options.type,
@@ -409,9 +423,22 @@ export function sendMeshMessage(options: MeshSendOptions): Promise<void> {
 		});
 		socket.on("error", (error: NodeJS.ErrnoException) => {
 			if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
-				// The peer is gone; its file (if any) is stale. Reclaim it so
-				// the next bind/connect pair starts clean.
-				removeFile(socketPath);
+				// The peer is gone; remove the stale file only if it is still the
+				// exact file this connect probed. A rebind in between is a live
+				// peer and must keep its socket.
+				try {
+					const current = statSync(socketPath);
+					if (
+						probedFile &&
+						current.dev === probedFile.dev &&
+						current.ino === probedFile.ino &&
+						current.birthtimeMs === probedFile.birthtimeMs
+					) {
+						removeFile(socketPath);
+					}
+				} catch {
+					// Already gone or replaced.
+				}
 				finish(new Error(`subagent "${options.toRunId}" is offline`));
 			} else {
 				finish(error);

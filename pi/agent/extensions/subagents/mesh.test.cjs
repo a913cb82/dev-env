@@ -133,6 +133,45 @@ const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await s
 	check("missing ack times out", timedOut);
 	await blackHole.close();
 
+	// --- pipelined frames in one chunk: the limit is per line, not per read ---
+	const pipeReceived = [];
+	const pipeServer = await mesh.startMeshServer({
+		socketDir, runId: "run-pipe", maxLineChars: 200,
+		onMessage: (msg) => pipeReceived.push(msg),
+	});
+	const pipeFrame = (id) => `${JSON.stringify({ v: 1, type: "steer", from: "run-aaa", to: "run-pipe", id, seq: 1, payload: { text: "a".repeat(70) } })}\n`;
+	const pipeFrames = pipeFrame("pipe-1") + pipeFrame("pipe-2");
+	const pipeLines = pipeFrames.split("\n").filter(Boolean);
+	let pipeAccepted = false;
+	await new Promise((resolve) => {
+		let acked = 0;
+		let buffer = "";
+		const sock = net.createConnection(pipeServer.socketPath);
+		sock.setEncoding("utf8");
+		sock.on("data", (chunk) => {
+			buffer += chunk;
+			let newline = buffer.indexOf("\n");
+			while (newline >= 0) {
+				const line = buffer.slice(0, newline);
+				buffer = buffer.slice(newline + 1);
+				try {
+					if (JSON.parse(line).type === "ack") acked++;
+				} catch { /* ignore */ }
+				newline = buffer.indexOf("\n");
+			}
+			if (acked >= 2) { sock.end(); resolve(); }
+		});
+		sock.on("error", () => resolve());
+		sock.on("close", () => resolve());
+		sock.on("connect", () => sock.write(pipeFrames));
+	});
+	await until(() => pipeReceived.length === 2);
+	pipeAccepted = pipeReceived.length === 2 && pipeReceived[0].id === "pipe-1" && pipeReceived[1].id === "pipe-2";
+	check("pipelined frames in one chunk are accepted per line",
+		pipeLines.every((line) => line.length <= 200) && pipeFrames.length > 201 && pipeAccepted,
+		JSON.stringify({ lengths: pipeLines.map((line) => line.length), total: pipeFrames.length, received: pipeReceived.map((m) => m.id) }));
+	await pipeServer.close();
+
 	// --- oversize line rejected, server survives ---
 	const small = await mesh.startMeshServer({ socketDir, runId: "run-small", maxLineChars: 256, onMessage: (msg) => receivedA.push(msg) });
 	receivedA.length = 0;

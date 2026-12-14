@@ -15,14 +15,19 @@ function messageText(message: any): string {
 		.join("\n");
 }
 
+function finiteUsage(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 function addUsage(target: UsageSummary, usage: any): void {
 	if (!usage || typeof usage !== "object") return;
-	target.input += Number(usage.input) || 0;
-	target.output += Number(usage.output) || 0;
-	target.cacheRead += Number(usage.cacheRead) || 0;
-	target.cacheWrite += Number(usage.cacheWrite) || 0;
-	target.totalTokens += Number(usage.totalTokens) || 0;
-	target.cost += Number(usage.cost?.total) || 0;
+	target.input += finiteUsage(usage.input);
+	target.output += finiteUsage(usage.output);
+	target.cacheRead += finiteUsage(usage.cacheRead);
+	target.cacheWrite += finiteUsage(usage.cacheWrite);
+	target.totalTokens += finiteUsage(usage.totalTokens);
+	const cost = typeof usage.cost === "number" ? usage.cost : usage.cost?.total;
+	target.cost += finiteUsage(cost);
 }
 
 function shortArgs(args: unknown): string {

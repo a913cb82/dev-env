@@ -631,7 +631,8 @@ function isPrunableSidecar(name: string): boolean {
 		name.endsWith(".resultsDelivered") ||
 		name.includes(".footerDismissed.") ||
 		name.endsWith(".pending.json") ||
-		name.endsWith(".messages.json")
+		name.endsWith(".messages.json") ||
+		name.endsWith(".mesh-offline")
 	);
 }
 
@@ -707,10 +708,10 @@ export async function drainPendingMessages(agentDir: string, runId: string): Pro
 			const existing = JSON.parse(readFileSync(target, "utf8"));
 			if (Array.isArray(existing)) queued = existing.filter(isValidPendingMessage);
 		} catch {
-		return [];
+			return [];
 		}
 		try {
-		rmSync(target, { force: true });
+			rmSync(target, { force: true });
 		} catch {
 			// A concurrent drain won; the messages are already taken.
 		}
@@ -817,8 +818,8 @@ export function pruneRecords(agentDir: string, options: PruneOptions = {}): Prun
 	const removeFile = (name: string) => {
 		try {
 			const target = join(dir, name);
-		if (statSync(target).isDirectory()) return;
-		rmSync(target, { force: true });
+			if (statSync(target).isDirectory()) return;
+			rmSync(target, { force: true });
 			mutated = true;
 		} catch {
 			// Concurrent writer (child settle, lock recovery) won the race.
