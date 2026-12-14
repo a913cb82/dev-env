@@ -35,7 +35,7 @@ export type DeliveryResult =
 	| { kind: "delivered"; channel: SubagentSendChannel; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "queued"; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "resumed"; record: AgentRecord; failed: AgentRecord[]; text: string }
-	| { kind: "root"; failed: AgentRecord[]; text: string }
+	| { kind: "root"; runId: string; failed: AgentRecord[]; text: string }
 	| { kind: "self"; record?: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "failed"; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "unreachable"; record: AgentRecord; failed: AgentRecord[]; text: string }
@@ -71,7 +71,7 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 			rootRunId = current.rootRunId;
 		}
 	}
-	const text = options.forwardedText ? options.forwardedText(failed, options.text) : options.text;
+	const text = failed.length > 0 && options.forwardedText ? options.forwardedText(failed, options.text) : options.text;
 	if (options.forbidSelf && ((target && target.runId === options.fromRunId) || (!target && rootRunId === options.fromRunId))) {
 		return { kind: "self", record: target, failed, text };
 	}
@@ -93,7 +93,7 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 		} catch (error) {
 			return { kind: "offline", failed, text, error: errorOf(error) };
 		}
-		return { kind: "root", failed, text };
+		return { kind: "root", runId: rootRunId, failed, text };
 	}
 
 	const sender = {

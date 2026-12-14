@@ -1177,28 +1177,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			const agentDir = getAgentDir();
 			const records = getCachedRecords(agentDir);
 			const resolved = resolveAgentPath(records, { anchorRunId: runtime!.runId, rootRunId: runtime!.rootRunId, target: params.target });
-			let record = resolved.record;
-			let rootRunId = resolved.runId;
-			let message = params.message;
-			let failed: AgentRecord[] = [];
-			if (record?.status === "failed") {
-				const target = forwardTargetForFailed(records, record);
-				failed = target.failed;
-				const failedLabel = failed.map((item) => item.name).join(" -> ");
-				message = `Message for failed subagent ${failedLabel} (forwarded): ${params.message}`;
-				if (target.runId === runtime!.runId) {
-					return {
-						content: [{ type: "text", text: `${record.name} failed and cannot receive messages.` }],
-						details: { record },
-					};
-				}
-				rootRunId = target.runId;
-				record = target.record;
-			}
-			const refused = mode === "interrupt" && (!record || !isAncestorScope(records, runtime!.runId, record));
+			const record = resolved.record;
+			// Interrupt scope follows the recipient after failed-node forwarding;
+			// the delivery layer itself owns the forwarding and its message text.
+			const scopeTarget = record?.status === "failed" ? forwardTargetForFailed(records, record).record : record;
+			const refused = mode === "interrupt" && (!scopeTarget || !isAncestorScope(records, runtime!.runId, scopeTarget));
 			const effectiveMode = refused ? "steer" : mode;
 			const refuse = (): never => {
-				if (record) throw new Error(`Cannot interrupt ${record.name}. Interrupt runs down the supervision line only. Sent as steering instead.`);
+				if (scopeTarget) throw new Error(`Cannot interrupt ${scopeTarget.name}. Interrupt runs down the supervision line only. Sent as steering instead.`);
 				throw new Error(`Cannot interrupt the root session. Interrupt runs down the supervision line only. Sent as steering instead.`);
 			};
 			const effectiveSignal = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
@@ -1228,14 +1214,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				agentDir,
 				fromRunId: runtime!.runId,
 				target: record,
-				rootRunId: record ? undefined : rootRunId,
-				text: message,
+				rootRunId: record ? undefined : resolved.runId,
+				text: params.message,
 				mode: effectiveMode,
 				signal: effectiveSignal,
 				queueIfNotStarted: true,
 				forbidSelf: true,
+				forwardedText: (failed, text) =>
+					`Message for failed subagent ${failed.map((item) => item.name).join(" -> ")} (forwarded): ${text}`,
 				resume,
 			});
+			const failed = outcome.failed;
 			if (outcome.kind === "self") {
 				if (failed.length > 0) {
 					return {
@@ -1248,7 +1237,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			if (outcome.kind === "root") {
 				if (refused) refuse();
 				try {
-					await appendAgentMessage(agentDir, rootRunId, { from: senderName(runtime!.runId), mode: effectiveMode, text: outcome.text });
+					await appendAgentMessage(agentDir, outcome.runId, { from: senderName(runtime!.runId), mode: effectiveMode, text: outcome.text });
 				} catch {
 					// Audit is best effort; delivery already succeeded.
 				}

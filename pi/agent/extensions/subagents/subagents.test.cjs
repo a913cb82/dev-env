@@ -1178,6 +1178,12 @@ function check(name, cond, extra) {
 		const failedReceipt = await meshSend.execute("mesh-forward-failed", { target: "/mesh-child/mesh-failed", message: "for failed kid" }, undefined, undefined, {});
 		check("failed target message forwards to parent", /forwarded/i.test(failedReceipt.content[0].text) && failedReceipt.content[0].text.includes("child"), failedReceipt.content[0].text);
 		check("forwarded message reaches the parent", await until(() => meshSends.child.slice(failedBase).some((s) => String(s.message.content).includes("for failed kid"))), JSON.stringify(meshSends.child.slice(failedBase).map((s) => String(s.message.content))));
+		check("forwarded message names the failed chain", meshSends.child.slice(failedBase).some((s) => String(s.message.content).includes("Message for failed subagent failed-kid (forwarded): for failed kid")), JSON.stringify(meshSends.child.slice(failedBase).map((s) => String(s.message.content))));
+		// A failed node whose nearest healthy ancestor is the sender itself must
+		// refuse as failed instead of forwarding the message back to itself.
+		const selfFailedBase = meshSends.child.length;
+		const selfFailed = await meshTools.child.get("send_to_subagent").execute("mesh-self-failed", { target: "me/mesh-failed", message: "must not bounce" }, undefined, undefined, {});
+		check("failed own child cannot receive or self-forward", selfFailed.content[0].text.includes("failed-kid failed and cannot receive messages") && meshSends.child.length === selfFailedBase, selfFailed.content[0].text);
 		// Interrupt to the root refuses: nobody stands above the root.
 		let rootInterruptError;
 		try {
