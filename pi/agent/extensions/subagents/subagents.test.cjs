@@ -1218,6 +1218,9 @@ function check(name, cond, extra) {
 		const grandSend = meshTools.grand.get("send_to_subagent");
 		await grandSend.execute("mesh-sibling", { target: "../mesh-aunt", message: "sibling hello" }, undefined, undefined, {});
 		check("sibling message arrives", await until(() => meshSends.aunt.some((s) => String(s.message.content).includes("sibling hello"))), JSON.stringify(meshSends.aunt));
+		await grandSend.execute("mesh-root-msg", { target: "/", message: "hello root" }, undefined, undefined, {});
+		check("message to root arrives", await until(() => meshSends.parent.some((s) => String(s.message.content).includes("hello root"))), JSON.stringify(meshSends.parent));
+		check("root message audited once", registry.readAgentMessages(meshAgentDir, "mesh-parent").filter((m) => m.text === "hello root").length === 1, JSON.stringify(registry.readAgentMessages(meshAgentDir, "mesh-parent")));
 		// Receipts name the transport honestly (mesh receipt, not blind "sent").
 		const meshReceipt = await meshSend.execute("mesh-receipt", { target: "mesh-aunt", message: "receipt check" }, undefined, undefined, {});
 		check("mesh steer receipt names the tool-call boundary", meshReceipt.content[0].text.includes("received") && meshReceipt.content[0].text.includes("tool call"), meshReceipt.content[0].text);
@@ -1483,6 +1486,7 @@ function check(name, cond, extra) {
 		// Queued target: the message parks until the session starts.
 		const queuedResult = await meshSend.execute("mesh-queue", { target: "me/mesh-queued", message: "wake up" }, undefined, undefined, {});
 		check("queued target parks the message", queuedResult.content[0].text.includes("Queued"), queuedResult.content[0].text);
+		check("queued message audited in target log", registry.readAgentMessages(meshAgentDir, "mesh-queued").some((m) => m.text === "wake up" && m.mode === "steer"), JSON.stringify(registry.readAgentMessages(meshAgentDir, "mesh-queued")));
 		check("pending sidecar exists", (await registry.drainPendingMessages(meshAgentDir, "mesh-queued")).length === 1);
 		{
 			const queueDir = path.join(sandbox, "queue-status-agent");
@@ -2222,6 +2226,8 @@ function check(name, cond, extra) {
 	else process.env.PI_SUBAGENT_COMMAND = savedProbeCmd;
 	check("live send receipt names the live channel", followToolReceipt.content[0].text.includes("live channel") && followToolReceipt.content[0].text.includes("live-receipt-child"), followToolReceipt.content[0].text);
 	check("live steer receipt names the tool-call boundary", followToolReceipt.content[0].text.includes("tool call"), followToolReceipt.content[0].text);
+	const liveReceiptRecord = registry.readRecords(spawnAgentDir).find((r) => r.name === "live-receipt-child");
+	check("live message audited in target log", liveReceiptRecord && registry.readAgentMessages(spawnAgentDir, liveReceiptRecord.runId).some((m) => m.mode === "steer" && m.text === "live check"), liveReceiptRecord && JSON.stringify(registry.readAgentMessages(spawnAgentDir, liveReceiptRecord.runId)));
 	// Interrupt stops the tool call first, then delivers: the run continues.
 	const intTools = new Map();
 	const intHandlers = new Map();
@@ -2671,19 +2677,22 @@ function check(name, cond, extra) {
 			check("slot holder queues the run", parkedRec.status === "queued", parkedRec.status);
 			await registry.queuePendingMessage(parkedAgentDir, parkedRec.runId, { from: "root", mode: "steer", text: "parked steer" });
 			await registry.queuePendingMessage(parkedAgentDir, parkedRec.runId, { from: "root", mode: "followUp", text: "parked followUp" });
+			await registry.queuePendingMessage(parkedAgentDir, parkedRec.runId, { from: "root", mode: "interrupt", text: "parked interrupt" });
 			parkedSlot();
 			await waitGate(parkedGate, parkedRec.runId, 1);
 			check("queued run receives parked messages at launch", await until(() => {
 				const trace = gateTrace(parkedGate, parkedRec.runId);
-				return trace.some((entry) => entry.message === "parked steer") && trace.some((entry) => entry.message === "parked followUp");
+				return trace.some((entry) => entry.message === "parked steer") && trace.some((entry) => entry.message === "parked followUp") && trace.some((entry) => entry.message === "parked interrupt");
 			}, 2000), JSON.stringify(gateTrace(parkedGate, parkedRec.runId)));
 			const trace = gateTrace(parkedGate, parkedRec.runId);
 			const prompts = trace.filter((entry) => entry.type === "prompt");
 			check("initial task remains the first prompt", prompts[0]?.message === "parked task" && prompts[0]?.streamingBehavior === undefined, JSON.stringify(prompts));
 			const parkedSteer = trace.find((entry) => entry.message === "parked steer");
 			const parkedFollow = trace.find((entry) => entry.message === "parked followUp");
+			const parkedInterrupt = trace.find((entry) => entry.message === "parked interrupt");
 			check("parked steer launches as steer", parkedSteer?.streamingBehavior === "steer", JSON.stringify(parkedSteer));
 			check("parked followUp launches as followUp", parkedFollow?.streamingBehavior === "followUp", JSON.stringify(parkedFollow));
+			check("parked interrupt launches as steer", parkedInterrupt?.streamingBehavior === "steer", JSON.stringify(parkedInterrupt));
 		} finally {
 			parkedSlot();
 		}
@@ -3103,6 +3112,7 @@ function check(name, cond, extra) {
 				else process.env.PI_SUBAGENT_COMMAND = savedCmd;
 			}
 			check("resume allowed when parent settled", sendResult?.content[0].text.includes("Resumed ref-child"), sendError?.message ?? sendResult?.content[0].text);
+			check("resumed message audited in target log", registry.readAgentMessages(agentDir, "ref-child").some((m) => m.mode === "steer" && m.text === "again"), JSON.stringify(registry.readAgentMessages(agentDir, "ref-child")));
 			await ext.tools.get("cancel_subagent").execute("resume-cancel", { target: "ref-child" }, undefined, undefined, {});
 			await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}

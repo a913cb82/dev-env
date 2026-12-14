@@ -1272,6 +1272,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				resume,
 			});
 			const failed = outcome.failed;
+			// Mesh arrivals (including the root) audit themselves in the
+			// receiver; every other transport (live RPC, starting queue,
+			// queued parking, transcript resume) is audited here so every
+			// delivered cross message lands in the target's log exactly once.
+			const auditTarget = async (runId: string) => {
+				try {
+					await appendAgentMessage(agentDir, runId, { from: senderName(runtime!.runId), mode: effectiveMode, text: outcome.text });
+				} catch {
+					// Audit is best effort; delivery already succeeded.
+				}
+			};
 			if (outcome.kind === "self") {
 				if (failed.length > 0) {
 					return {
@@ -1283,11 +1294,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			}
 			if (outcome.kind === "root") {
 				if (refused) refuse();
-				try {
-					await appendAgentMessage(agentDir, outcome.runId, { from: senderName(runtime!.runId), mode: effectiveMode, text: outcome.text });
-				} catch {
-					// Audit is best effort; delivery already succeeded.
-				}
 				const baseReceipt = effectiveMode === "followUp"
 					? `Sent follow-up message to the root session: received, delivers when it settles.`
 					: `Sent steering message to the root session: received, delivers after its current tool call.`;
@@ -1307,6 +1313,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			if (refused) refuse();
 			const deliveredRecord = outcome.record;
 			const channel = outcome.kind === "delivered" ? outcome.channel : undefined;
+			if (outcome.kind === "queued" || outcome.kind === "resumed" || channel === "live" || channel === "starting") {
+				await auditTarget(deliveredRecord.runId);
+			}
 			const forwardedNote = failed.length > 0
 				? `Forwarded from failed subagent ${failed.map((item) => item.name).join(" -> ")} to ${deliveredRecord.name}. `
 				: "";
