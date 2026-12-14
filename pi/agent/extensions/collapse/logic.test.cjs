@@ -526,6 +526,12 @@ function check(name, cond, extra) {
       JSON.stringify(plan([msg("assistant", [call("a", "read"), think("hmm"), call("b", "bash")])])) === '[["a","b"]]');
     check("trailing text does not split",
       JSON.stringify(plan([msg("assistant", [call("a", "read"), text("done")]), msg("assistant", [call("b", "bash")])])) === '[["a","b"]]');
+    check("text between calls of one message matches live (no split)",
+      JSON.stringify(plan([msg("assistant", [call("a", "read"), text("mid"), call("b", "bash")])])) === '[["a","b"]]');
+    check("text before the first call still splits",
+      JSON.stringify(plan([msg("assistant", [call("a", "read")]), msg("assistant", [text("before"), call("b", "bash")])])) === '[["a"],["b"]]');
+    check("foreign tools without ids split",
+      JSON.stringify(plan([msg("assistant", [call("a", "read"), { type: "toolCall", name: "mcp_x" }, call("b", "bash")])])) === '[["a"],["b"]]');
     // A prose-only assistant message renders a visible row of its own, so
     // tools after it must not merge into the block above it. Trailing text
     // in a message WITH tools still renders below its rows (no split).

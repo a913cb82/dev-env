@@ -2,7 +2,7 @@
 // thinking rows). Only the width primitives come from pi-tui: terminal width
 // is grapheme/cell based, and every label budget must agree with the cell
 // count Pi actually renders.
-import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 /** One-cell left rule that groups a run of collapsed rows. It lives in
  *  column 1 and replaces the leading pad cell, so content still starts on
@@ -19,7 +19,7 @@ export const WHEEL_MS = 80;
 
 /** Frame index on the absolute wall-clock grid, no epoch or tracking. */
 export function wheelFrameAt(nowMs: number = Date.now()): number {
-  if (nowMs < 0) return 0;
+  if (!Number.isFinite(nowMs) || nowMs < 0) return 0;
   return Math.floor(nowMs / WHEEL_MS) % WHEEL_FRAMES.length;
 }
 
@@ -42,8 +42,10 @@ export function toolTimings(
   const num = (v: unknown): number | undefined =>
     typeof v === "number" && Number.isFinite(v) ? v : undefined;
   const entryTime = (e: { timestamp?: unknown }): number | undefined => {
-    const t = new Date(String(e.timestamp)).getTime();
-    return Number.isNaN(t) ? undefined : t;
+    if (typeof e.timestamp === "number") return Number.isFinite(e.timestamp) ? e.timestamp : undefined;
+    if (typeof e.timestamp !== "string" || e.timestamp.trim() === "") return undefined;
+    const t = new Date(e.timestamp).getTime();
+    return Number.isFinite(t) ? t : undefined;
   };
   const slot = (id: string) => {
     let s = out.get(id);
@@ -128,10 +130,11 @@ export function sessionContextEntries(source: unknown): any[] {
 }
 
 export function formatCharCount(chars: number): string {
-  const n = Math.max(0, Math.floor(chars));
-  // Always k units: one grammar for short and long rows, and a stable width
-  // for the right-aligned column. One decimal rounds 999 up to 1.0k. The
-  // column heading is implicit; no "ch" suffix.
+  const n = Number.isFinite(chars) ? Math.max(0, Math.floor(chars)) : 0;
+  // Compact units stay within a readable width at any magnitude; one decimal
+  // rounds 999 up to 1.0k and 999950 up to 1.0M instead of 1000.0k.
+  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}M`;
   return `${(n / 1000).toFixed(1)}k`;
 }
 
@@ -142,13 +145,17 @@ export function splitDirBase(filePath: string): { dir: string; base: string } {
 }
 
 export function formatLineRange(offset?: number | null, limit?: number | null): string {
-  if (offset == null && limit == null) return "";
-  const start = offset ?? 1;
-  if (limit == null) return `:${start}`;
-  // A zero/negative limit is not a range: show the single start line rather
-  // than an impossible `:10-9`.
-  const span = Math.max(1, Math.floor(limit));
-  return `:${start}-${start + span - 1}`;
+  const normalize = (value: unknown): number | undefined => {
+    const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+    if (!Number.isFinite(n)) return undefined;
+    return Math.max(1, Math.floor(n));
+  };
+  const off = normalize(offset);
+  const lim = normalize(limit);
+  if (off === undefined && lim === undefined) return "";
+  const start = off ?? 1;
+  if (lim === undefined) return `:${start}`;
+  return `:${start}-${start + lim - 1}`;
 }
 
 export function collapseWhitespace(text: string): string {
@@ -167,6 +174,14 @@ export function truncateMiddle(text: string, maxChars: number): string {
   return `${head}…${tail}`;
 }
 
+/** UTF-16-safe head/tail slices: never cut between a surrogate pair. */
+function safeHead(text: string, maxChars: number): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit <= 0) return "";
+  const cut = text.slice(0, limit);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
 /** Drop a surrogate half left at a slice boundary, so a windowed preview can
  *  never emit a lone surrogate (renders as a replacement glyph). */
 function dropSplitSurrogate(text: string, side: "head" | "tail"): string {
@@ -183,8 +198,18 @@ function dropSplitSurrogate(text: string, side: "head" | "tail"): string {
  *  keeps the result byte-identical to the exact path and never costs more
  *  than the old behaviour. */
 export function thinkingPreview(text: string, maxChars = 64): string {
-  const cells = Math.max(1, Math.floor(maxChars));
-  if (cells < 2) return truncateMiddle(collapseWhitespace(text), cells);
+  const cells = Math.max(1, Number.isFinite(maxChars) ? Math.floor(maxChars) : 64);
+  if (cells === 1) {
+    // Tiny budget: find the first non-whitespace glyph in bounded windows
+    // instead of collapsing the entire input.
+    let window = 256;
+    for (;;) {
+      if (text.length <= window) return truncateMiddle(collapseWhitespace(text), 1);
+      const head = collapseWhitespace(dropSplitSurrogate(text.slice(0, window), "tail"));
+      if (head) return sliceByColumn(head, 0, 1, true);
+      window *= 2;
+    }
+  }
   const start = Math.ceil((cells - 1) / 2);
   const end = Math.max(0, cells - 1 - start);
   let window = Math.max(256, cells * 4);
@@ -378,7 +403,7 @@ const BASH_SUMMARY_WINDOW = 4096;
 
 export function summarizeBashCommand(command: string): string {
   const text = command ?? "";
-  return collapseWhitespace(text.length > BASH_SUMMARY_WINDOW ? text.slice(0, BASH_SUMMARY_WINDOW) : text);
+  return collapseWhitespace(text.length > BASH_SUMMARY_WINDOW ? safeHead(text, BASH_SUMMARY_WINDOW) : text);
 }
 
 export interface ReadLineParts {
@@ -403,17 +428,118 @@ export function readLineParts(args: {
  *  must not freeze the renderer or allocate its whole JSON form. */
 const FALLBACK_VALUE_CHARS = 4096;
 
-/** Stringify a value without letting a huge/circular value throw or
- *  allocate without bound. */
+/** Bounded JSON serializer: walks only as much of the value as can fit,
+ *  instead of calling JSON.stringify on the whole megabyte and slicing the
+ *  result. Small values are byte-identical to JSON.stringify's compact/2-space
+ *  forms. Circular paths become "[Circular]"; shared non-circular references
+ *  serialize twice (only the active recursion path is tracked). */
 function boundedJson(value: unknown, pretty: boolean): string {
+  let remaining = FALLBACK_VALUE_CHARS;
+  let nodes = 0;
+  const active = new WeakSet<object>();
+  const emit = (text: string): string => {
+    if (remaining <= 0) return "";
+    if (text.length <= remaining) {
+      remaining -= text.length;
+      return text;
+    }
+    const cut = `${safeHead(text, Math.max(0, remaining - 1))}…`;
+    remaining = 0;
+    return cut;
+  };
+  const indent = (depth: number): string => (pretty ? "  ".repeat(depth) : "");
+  const serialize = (current: unknown, depth: number): string | undefined => {
+    if (remaining <= 0) return undefined;
+    if (nodes++ > 512) return emit("…");
+    if (current === null) return emit("null");
+    const kind = typeof current;
+    if (kind === "string") {
+      const text = current as string;
+      if (text.length <= remaining - 2) return emit(JSON.stringify(text));
+      return emit(JSON.stringify(`${safeHead(text, Math.max(0, remaining - 2))}…`));
+    }
+    if (kind === "number") return emit(Number.isFinite(current as number) ? String(current) : "null");
+    if (kind === "boolean") return emit(String(current));
+    if (kind !== "object") return undefined;
+    const object = current as Record<string, unknown>;
+    if (typeof (object as { toJSON?: unknown }).toJSON === "function") {
+      try {
+        return serialize((object as { toJSON: () => unknown }).toJSON(), depth + 1);
+      } catch {
+        return undefined;
+      }
+    }
+    if (active.has(object)) return emit('"[Circular]"');
+    if (depth > 12) return emit('"…"');
+    active.add(object);
+    try {
+      if (Array.isArray(object)) {
+        const empty = object.length === 0;
+        let out = emit(empty ? "[]" : "[");
+        if (empty || remaining <= 0) return out;
+        let first = true;
+        let omitted = false;
+        const limit = Math.min(object.length, 512);
+        for (let i = 0; i < limit; i++) {
+          if (remaining <= 0) {
+            omitted = true;
+            break;
+          }
+          const child = serialize(object[i], depth + 1);
+          if (child === undefined) continue;
+          if (!first) out += emit(pretty ? ",\n" : ",");
+          else if (pretty) out += emit("\n");
+          if (pretty) out += emit(indent(depth + 1));
+          out += child;
+          first = false;
+        }
+        if (object.length > limit) omitted = true;
+        if (omitted && remaining > 0 && !first) out += emit(pretty ? ",\n…" : ",…");
+        if (pretty) out += emit(`\n${indent(depth)}]`);
+        else out += emit("]");
+        return out;
+      }
+      const keys = Object.keys(object);
+      const empty = keys.length === 0;
+      let out = emit(empty ? "{}" : "{");
+      if (empty || remaining <= 0) return out;
+      let first = true;
+      let omitted = false;
+      const limit = Math.min(keys.length, 512);
+      for (let i = 0; i < limit; i++) {
+        if (remaining <= 0) {
+          omitted = true;
+          break;
+        }
+        const key = keys[i]!;
+        const child = serialize(object[key], depth + 1);
+        if (child === undefined) continue;
+        if (!first) out += emit(pretty ? ",\n" : ",");
+        else if (pretty) out += emit("\n");
+        if (pretty) out += emit(`${indent(depth + 1)}${JSON.stringify(key)}: `);
+        else out += emit(`${JSON.stringify(key)}:`);
+        out += child;
+        first = false;
+      }
+      if (keys.length > limit) omitted = true;
+      if (omitted && remaining > 0 && !first) out += emit(pretty ? ",\n…" : ",…");
+      if (pretty) out += emit(`\n${indent(depth)}}`);
+      else out += emit("}");
+      return out;
+    } finally {
+      active.delete(object);
+    }
+  };
   try {
-    const text = JSON.stringify(value, null, pretty ? 2 : 0);
-    if (text === undefined) return String(value);
-    return text.length > FALLBACK_VALUE_CHARS
-      ? `${text.slice(0, FALLBACK_VALUE_CHARS)}…`
-      : text;
+    const out = serialize(value, 0);
+    if (out === undefined) return String(value);
+    return out.length > FALLBACK_VALUE_CHARS ? `${safeHead(out, FALLBACK_VALUE_CHARS - 1)}…` : out;
   } catch {
-    return String(value);
+    try {
+      return safeHead(String(value), FALLBACK_VALUE_CHARS);
+    } catch {
+      return "";
+    }
   }
 }
 
@@ -422,6 +548,8 @@ function boundedJson(value: unknown, pretty: boolean): string {
  *  when expanded. Bounded: a megabyte argument costs its head only. */
 export function fallbackArgsText(args: unknown, expanded: boolean, maxChars = 100): string {
   if (args == null) return "";
+  const limit = Math.max(0, Math.floor(Number.isFinite(maxChars) ? maxChars : 100));
+  if (limit <= 0) return "";
   const entries = typeof args === "object" && !Array.isArray(args)
     ? Object.entries(args as Record<string, unknown>)
     : [["args", args] as [string, unknown]];
@@ -430,20 +558,37 @@ export function fallbackArgsText(args: unknown, expanded: boolean, maxChars = 10
     return entries.map(([key, value]) => {
       const text = typeof value === "string"
         ? (value.length > FALLBACK_VALUE_CHARS
-          ? `${value.slice(0, FALLBACK_VALUE_CHARS)}…`
+          ? `${safeHead(value, FALLBACK_VALUE_CHARS)}…`
           : value)
         : boundedJson(value, true);
       return `  ${key}: ${text.replace(/\t/g, "   ").replace(/\r/g, "").split("\n").join("\n    ")}`;
     }).join("\n");
   }
-  const pairs = entries.map(([key, value]) => {
+  const pieces: string[] = [];
+  let used = 0;
+  for (const [key, value] of entries) {
     // Stringify the head of a long string/array instead of a megabyte of it.
     const shown = typeof value === "string"
-      ? JSON.stringify(value.slice(0, 256))
+      ? JSON.stringify(safeHead(value, 256))
       : boundedJson(value, false);
-    return `${key}=${shown}`;
-  }).join(" ");
-  return pairs.length > maxChars ? `${pairs.slice(0, maxChars - 3)}...` : pairs;
+    const piece = `${key}=${shown}`;
+    const sep = pieces.length > 0 ? 1 : 0;
+    if (used + sep + piece.length <= limit) {
+      pieces.push(piece);
+      used += sep + piece.length;
+      continue;
+    }
+    if (pieces.length === 0) {
+      if (limit <= 3) return safeHead(piece, limit);
+      return `${safeHead(piece, limit - 3)}...`;
+    }
+    const joined = pieces.join(" ");
+    const room = limit - joined.length - 1 - 3;
+    if (room > 0) return `${joined} ${safeHead(piece, room)}...`;
+    if (limit <= 3) return safeHead(joined, limit);
+    return `${safeHead(joined, limit - 3)}...`;
+  }
+  return pieces.join(" ");
 }
 
 /** The first lines of a result and how many are left: Pi previews ten lines
@@ -456,16 +601,17 @@ export function previewLines(text: string, expanded: boolean, limit = 10): { lin
   // Collapsed: count newlines once, but allocate only the previewed lines.
   // `split("\n")` on a multi-megabyte result allocated thousands of
   // strings just to show ten.
+  const maxLines = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
   let total = 1;
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) total++;
   const lines: string[] = [];
   let start = 0;
-  for (let i = 0; i < text.length && lines.length < limit; i++) {
+  for (let i = 0; i < text.length && lines.length < maxLines; i++) {
     if (text.charCodeAt(i) !== 10) continue;
     lines.push(text.slice(start, i));
     start = i + 1;
   }
-  if (lines.length < limit && start <= text.length) lines.push(text.slice(start));
+  if (maxLines > 0 && lines.length < maxLines && start <= text.length) lines.push(text.slice(start));
   return { lines, remaining: Math.max(0, total - lines.length) };
 }
 
@@ -486,23 +632,33 @@ export function hasThinkingText(message: unknown): boolean {
 /** Number of Pi-visible thinking runs in a message. Pi coalesces adjacent
  *  thinking blocks into one hidden label; blank-only runs contribute
  *  nothing. A non-thinking block (text, tool call) separates runs. */
-export function thinkingRunCount(message: unknown): number {
+/** The non-blank thinking runs of one assistant message, in content order.
+ *  Adjacent thinking blocks are one run (Pi renders them as one hidden label);
+ *  a run separated by text or a tool call is a separate block and gets its
+ *  own preview row and header count. */
+export function extractThinkingRuns(message: unknown): string[] {
   const content = (message as { content?: unknown } | undefined)?.content;
-  if (!Array.isArray(content)) return 0;
-  let runs = 0;
+  if (!Array.isArray(content)) return [];
+  const runs: string[] = [];
   for (let i = 0; i < content.length; i++) {
     const block = content[i] as { type?: unknown; thinking?: unknown } | null | undefined;
     if (block?.type !== "thinking") continue;
-    let nonBlank = false;
+    const parts: string[] = [];
     for (; i < content.length; i++) {
       const peer = content[i] as { type?: unknown; thinking?: unknown } | null | undefined;
       if (peer?.type !== "thinking") break;
-      if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") nonBlank = true;
+      if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") {
+        parts.push(peer.thinking);
+      }
     }
     i--;
-    if (nonBlank) runs++;
+    if (parts.length > 0) runs.push(parts.join("\n\n"));
   }
   return runs;
+}
+
+export function thinkingRunCount(message: unknown): number {
+  return extractThinkingRuns(message).length;
 }
 
 /** True when a content array renders any visible text block. The one
@@ -517,19 +673,9 @@ export function extractThinkingText(message: {
   content?: unknown;
 }): string | undefined {
   if (!message || message.role !== "assistant" || !Array.isArray(message.content)) return undefined;
-  const blocks: string[] = [];
-  for (const block of message.content) {
-    const candidate = block as { type?: unknown; thinking?: unknown } | null | undefined;
-    if (
-      candidate?.type === "thinking" &&
-      typeof candidate.thinking === "string" &&
-      candidate.thinking.trim()
-    ) {
-      blocks.push(candidate.thinking);
-    }
-  }
-  if (blocks.length === 0) return undefined;
-  return blocks.join("\n\n");
+  const runs = extractThinkingRuns(message);
+  if (runs.length === 0) return undefined;
+  return runs.join("\n\n");
 }
 
 /** Does anything visible render ABOVE this message's first tool call?
@@ -566,7 +712,9 @@ export function hasLeadingVisibleContent(message: {
  *  components. */
 export function labelBudget(stdoutColumns?: unknown, outputPad = 1): number {
   const cols =
-    typeof stdoutColumns === "number" && stdoutColumns > 0 ? Math.floor(stdoutColumns) : 80;
+    typeof stdoutColumns === "number" && Number.isFinite(stdoutColumns) && stdoutColumns > 0
+      ? Math.floor(stdoutColumns)
+      : 80;
   const pad = outputPad === 0 ? 0 : 1;
   // Pi renders at the terminal width, and the label sits in a Text with `pad`
   // columns on each side. One column is held back on purpose: a label built
@@ -579,9 +727,15 @@ export function labelBudget(stdoutColumns?: unknown, outputPad = 1): number {
 
 /** Right-align `right` within `width` after `left`, truncating left if needed. */
 export function padLabel(left: string, right: string, width: number): string {
-  const gap = width - visibleWidth(left) - visibleWidth(right);
+  if (!Number.isFinite(width)) width = 0;
+  width = Math.max(0, Math.floor(width));
+  const rightWidth = visibleWidth(right);
+  const gap = width - visibleWidth(left) - rightWidth;
   if (gap >= 1) return `${left}${" ".repeat(gap)}${right}`;
-  const maxLeft = Math.max(1, width - visibleWidth(right) - 4);
+  if (gap === 0) return `${left}${right}`;
+  if (width === 0) return "";
+  if (rightWidth >= width) return truncateMiddle(right, width);
+  const maxLeft = Math.max(1, width - rightWidth - 4);
   return `${truncateMiddle(left, maxLeft)} ${right}`;
 }
 
@@ -674,7 +828,7 @@ const ROW_FIRST_LINE = new Set(["prompt", "message", "task"]);
 const ROW_VALUE_NODES = 32;
 const ROW_VALUE_DEPTH = 4;
 function boundedJsonValue(value: unknown): string | undefined {
-  const seen = new WeakSet<object>();
+  const active = new WeakSet<object>();
   let left = ROW_VALUE_CHARS;
   let nodes = 0;
   const trim = (value: unknown, depth: number): unknown => {
@@ -685,34 +839,38 @@ function boundedJsonValue(value: unknown): string | undefined {
         left -= value.length;
         return value;
       }
-      const head = value.slice(0, Math.max(0, left - 1));
+      const head = safeHead(value, Math.max(0, left - 1));
       left = 0;
       return `${head}…`;
     }
     if (value === null || typeof value === "number" || typeof value === "boolean") return value;
     if (typeof value !== "object") return undefined;
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
-      return trim((value as { toJSON: () => unknown }).toJSON(), depth + 1);
-    }
-    if (depth >= ROW_VALUE_DEPTH) return "…";
-    if (Array.isArray(value)) {
-      const out: unknown[] = [];
-      for (const item of value) {
+    if (active.has(value)) return "[Circular]";
+    active.add(value);
+    try {
+      if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+        return trim((value as { toJSON: () => unknown }).toJSON(), depth + 1);
+      }
+      if (depth >= ROW_VALUE_DEPTH) return "…";
+      if (Array.isArray(value)) {
+        const out: unknown[] = [];
+        for (const item of value) {
+          if (left <= 0 || nodes >= ROW_VALUE_NODES) break;
+          out.push(trim(item, depth + 1));
+        }
+        return out;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value)) {
         if (left <= 0 || nodes >= ROW_VALUE_NODES) break;
-        out.push(trim(item, depth + 1));
+        const shown = key.slice(0, 64);
+        left -= shown.length + 4;
+        out[shown] = trim(item, depth + 1);
       }
       return out;
+    } finally {
+      active.delete(value);
     }
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (left <= 0 || nodes >= ROW_VALUE_NODES) break;
-      const shown = key.slice(0, 64);
-      left -= shown.length + 4;
-      out[shown] = trim(item, depth + 1);
-    }
-    return out;
   };
   try {
     return JSON.stringify(trim(value, 0));
@@ -725,7 +883,7 @@ function boundedJsonValue(value: unknown): string | undefined {
  *  message reads as prose instead of `\n` escapes. */
 function rowValue(value: unknown): string | undefined {
   if (typeof value === "string") {
-    return JSON.stringify(value.slice(0, ROW_VALUE_CHARS).replace(/\s+/g, " ").trim());
+    return JSON.stringify(safeHead(value, ROW_VALUE_CHARS).replace(/\s+/g, " ").trim());
   }
   if (value === undefined) return undefined;
   if (value === null) return "null";
@@ -762,10 +920,14 @@ export function genericToolRow(args: unknown): GenericRow {
   if (!args || typeof args !== "object" || Array.isArray(args)) return empty;
   const record = args as Record<string, unknown>;
   const squash = (value: unknown): string =>
-    typeof value === "string" ? value.slice(0, 4096).replace(/\s+/g, " ").trim() : "";
+    typeof value === "string" ? safeHead(value, 4096).replace(/\s+/g, " ").trim() : "";
   const command = squash(record.command) || squash(record.cmd);
   if (command) {
-    return { key: "command", primary: summarizeBashCommand(command), pairs: rowPairs(record, "command") };
+    return {
+      key: "command",
+      primary: summarizeBashCommand(command),
+      pairs: rowPairs(record, new Set(["command", "cmd"])),
+    };
   }
   for (const key of ROW_PRIMARY_KEYS) {
     const value =
@@ -862,49 +1024,54 @@ export function planToolRuns(
       if (isVisibleMessage(message.role)) boundary();
       continue;
     }
-    // Visible content before the last tool call of this message splits;
-    // trailing content renders below the rows and changes nothing.
+    // Mirror hasLeadingVisibleContent: only visible prose BEFORE the first
+    // tool call splits. Live traceOnMessageUpdate stops scanning at the first
+    // toolCall, so text between or after tool calls never starts a new run;
+    // treating it as a split here made restore disagree with the live screen.
     const parts = message.content;
-    let lastTool = -1;
+    let firstTool = -1;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i] as { type?: unknown } | undefined;
-      if (part?.type === "toolCall") lastTool = i;
+      if (part?.type === "toolCall") {
+        firstTool = i;
+        break;
+      }
     }
     // No tool calls at all: a prose-only message is a visible row of its
     // own, so it breaks the run (thinking-only renders no row: no break).
-    if (lastTool < 0) {
+    if (firstTool < 0) {
       if (parts.some(visible)) boundary();
       continue;
     }
-    let seenTool = false;
-    let splitBeforeNextTool = false;
-    for (let i = 0; i < parts.length; i++) {
+    for (let i = 0; i < firstTool; i++) {
+      if (visible(parts[i])) {
+        boundary();
+        break;
+      }
+    }
+    for (let i = firstTool; i < parts.length; i++) {
       const part = parts[i] as { type?: unknown; id?: unknown; name?: unknown } | undefined;
-      if (part?.type === "toolCall") {
-        if (splitBeforeNextTool) {
-          boundary();
-          splitBeforeNextTool = false;
-        }
-        const id = typeof part.id === "string" && part.id ? part.id : undefined;
-        const name = typeof part.name === "string" ? part.name : "";
-        if (id && isOwnTool(name)) {
-          // A rebuilt/forked branch can repeat a toolCall id. One entry can
-          // name only one run; placing it twice made two run arrays own the
-          // same row and the earlier header paint without it.
-          if (!seenIds.has(id)) {
-            seenIds.add(id);
-            current.push(id);
-            seenTool = true;
-          }
-        } else if (id) {
-          // Foreign tools render their own stock block: rows never span it.
-          boundary();
-        }
+      if (part?.type !== "toolCall") continue;
+      const id = typeof part.id === "string" && part.id ? part.id : undefined;
+      const name = typeof part.name === "string" ? part.name : "";
+      if (!isOwnTool(name)) {
+        // Foreign tools render their own stock block even without an id:
+        // rows never span it.
+        boundary();
         continue;
       }
-      if (visible(part) && i < lastTool) {
-        if (seenTool) splitBeforeNextTool = true;
-        else boundary();
+      if (!id) {
+        // A mounted own tool without an id still renders a component; the
+        // run must not span it or two adjacent rows would hide it.
+        boundary();
+        continue;
+      }
+      // A rebuilt/forked branch can repeat a toolCall id. One entry can
+      // name only one run; placing it twice made two run arrays own the
+      // same row and the earlier header paint without it.
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        current.push(id);
       }
     }
   }
@@ -960,7 +1127,7 @@ function scanThinkingContent(
       for (; i < content.length; i++) {
         const peer = content[i];
         if (peer?.type !== "thinking") break;
-        if ((peer.thinking ?? "").trim() !== "") nonBlank = true;
+        if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") nonBlank = true;
       }
       i--;
       if (!nonBlank) continue;
@@ -1024,12 +1191,14 @@ export function isSafeToDetach(
 
 /** Strip SGR color codes plus OSC hyperlink sequences. Rows carry both. */
 export function stripAnsi(line: string): string {
-  return String(line ?? "")
-    // OSC (including ST-terminated) and the full CSI parameter/intermediate
-    // grammar: the old `[0-9;]*` pattern left `\x1b[?25l`-style sequences
-    // in labels and made them look like content.
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  const text = String(line ?? "");
+  try {
+    return stripTerminalSequences(text);
+  } catch {
+    return text
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  }
 }
 
 /** Partial-detach predicate: the thinking children of a MIXED message

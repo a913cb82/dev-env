@@ -1088,6 +1088,164 @@ const loadFixture = (name) =>
       thirdText.includes("Some prose here"), thirdText);
   }
 
+  // R31. Interleaved prose inside one tool-bearing message must group the
+  // same live and after reload. Live stops scanning at the first toolCall,
+  // so the second tool joins the same run; the restore planner used to split
+  // on mid-message prose and produce two adjacent headers.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "m1" },
+      { op: "tool", id: "m1", toolId: "g1", name: "bash", args: { command: "echo one" } },
+      { op: "text", id: "m1", text: "MID PROSE" },
+      { op: "tool", id: "m1", toolId: "g2", name: "bash", args: { command: "echo two" } },
+      { op: "end", id: "m1", stop: "toolUse" },
+      { op: "result", toolId: "g1", text: "one" },
+      { op: "result", toolId: "g2", text: "two" },
+      { op: "turn" },
+      { op: "tick" },
+    ]);
+    const live = driver.dump(world).lines;
+    check("interleaved prose groups both tools live",
+      live.filter((l) => /bash/.test(l) && /[▸▾⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\d+ bash/.test(l)).length === 1 &&
+        live.some((l) => l.includes("2 bash")), live.join("\n"));
+    await driver.reload(world);
+    const restored = driver.dump(world).lines;
+    check("interleaved prose groups both tools after reload",
+      restored.some((l) => l.includes("2 bash")) &&
+        restored.filter((l) => /[▸▾⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\d+ bash/.test(l)).length === 1,
+      restored.join("\n"));
+  }
+
+  // R32. A partially detached mixed row must stay detached across a resize.
+  // Relabelling through Pi's setter rebuilt its hidden-thinking child, which
+  // then painted beside the run's own preview.
+  {
+    const before = process.stdout.columns;
+    const setCols = (n) => Object.defineProperty(process.stdout, "columns", { value: n, configurable: true, writable: true });
+    setCols(100);
+    try {
+      const world = driver.createWorld(PI, { width: 100 });
+      await driver.restore(world, []);
+      await driver.runLive(world, [
+        { op: "user", text: "go" },
+        { op: "start", id: "m1" },
+        { op: "text", id: "m1", text: "PROSE BEFORE" },
+        { op: "thinking", id: "m1", text: "THINKING BODY ".repeat(10) },
+        { op: "tool", id: "m1", toolId: "p1", name: "bash", args: { command: "echo one" } },
+        { op: "end", id: "m1", stop: "toolUse" },
+        { op: "result", toolId: "p1", text: "one" },
+        { op: "turn" }, { op: "tick" }, { op: "tick" }, { op: "tick" },
+      ]);
+      const row = world.assistantComps.get("m1");
+      check("mixed row partially detaches before resize",
+        world.mod.detachDiag().includes("attached 1") ||
+          world.mod.traceEntries.get("p1") && world.mod.runThinkingCount(world.mod.traceEntries.get("p1").runId) === 1,
+        world.mod.detachDiag());
+      setCols(60);
+      world.width = 60;
+      driver.dump(world);
+      const kids = (row.contentContainer?.children ?? []).map((c) => c?.constructor?.name);
+      check("resize keeps the thinking child detached",
+        !kids.includes("MouseRegion"), JSON.stringify(kids));
+      driver.openRun(world, "p1");
+      const open = driver.dump(world).lines;
+      check("resize shows one thinking preview in the open run",
+        open.filter((l) => l.includes("THINKING BODY")).length === 1,
+        open.join("\n"));
+    } finally {
+      if (before === undefined) delete process.stdout.columns;
+      else setCols(before);
+    }
+  }
+
+  // R33. Narrow terminals middle-truncate the managed label; ownership must
+  // not depend on finding a fixed 20-char raw stem inside it.
+  {
+    const before = process.stdout.columns;
+    const setCols = (n) => Object.defineProperty(process.stdout, "columns", { value: n, configurable: true, writable: true });
+    setCols(30);
+    try {
+      const world = driver.createWorld(PI, { width: 30 });
+      await driver.restore(world, []);
+      await driver.runLive(world, [
+        { op: "user", text: "go" },
+        { op: "start", id: "m1" },
+        { op: "text", id: "m1", text: "PROSE BEFORE" },
+        { op: "thinking", id: "m1", text: "THINKING BODY ".repeat(10) },
+        { op: "tool", id: "m1", toolId: "p1", name: "bash", args: { command: "echo one" } },
+        { op: "end", id: "m1", stop: "toolUse" },
+        { op: "result", toolId: "p1", text: "one" },
+        { op: "turn" }, { op: "tick" }, { op: "tick" }, { op: "tick" },
+      ]);
+      const lines = driver.dump(world).lines;
+      check("narrow mixed row detaches into its run",
+        lines.some((l) => l.includes("1 bash") && l.includes("1 thinking")),
+        lines.join("\n"));
+      check("narrow mixed row leaves no stock thinking preview",
+        !lines.some((l) => l.includes("▏THINKING")), lines.join("\n"));
+    } finally {
+      if (before === undefined) delete process.stdout.columns;
+      else setCols(before);
+    }
+  }
+
+  // R34. Two messages with identical thinking text are two thinking blocks;
+  // text is not an identity key.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "thinking", id: "a", text: "same thought" },
+      { op: "tool", id: "a", toolId: "d1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "a", stop: "toolUse" },
+      { op: "result", toolId: "d1", text: "one" },
+      { op: "start", id: "b" },
+      { op: "thinking", id: "b", text: "same thought" },
+      { op: "tool", id: "b", toolId: "d2", name: "bash", args: { command: "echo two" } },
+      { op: "end", id: "b", stop: "toolUse" },
+      { op: "result", toolId: "d2", text: "two" },
+      { op: "turn" }, { op: "tick" }, { op: "tick" },
+    ]);
+    const lines = driver.dump(world).lines;
+    check("duplicate thinking text counts both blocks",
+      lines.some((l) => l.includes("2 bash") && l.includes("2 thinking")),
+      lines.join("\n"));
+    driver.openRun(world, "d1");
+    const open = driver.dump(world).lines;
+    check("duplicate thinking text renders two previews",
+      open.filter((l) => l.includes("same thought")).length === 2, open.join("\n"));
+  }
+
+  // R35. One message with two thinking runs (separated by a tool call) is
+  // two thinking blocks, matching the standalone `N thinking` count.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "m1" },
+      { op: "thinking", id: "m1", text: "FIRST THINK" },
+      { op: "tool", id: "m1", toolId: "m1t", name: "bash", args: { command: "echo one" } },
+      { op: "thinking", id: "m1", text: "SECOND THINK" },
+      { op: "end", id: "m1", stop: "toolUse" },
+      { op: "result", toolId: "m1t", text: "one" },
+      { op: "turn" }, { op: "tick" }, { op: "tick" },
+    ]);
+    const lines = driver.dump(world).lines;
+    check("two thinking runs in one message both count",
+      lines.some((l) => l.includes("1 bash") && l.includes("2 thinking")),
+      lines.join("\n"));
+    driver.openRun(world, "m1t");
+    const open = driver.dump(world).lines.join("\n");
+    check("two thinking runs render two previews",
+      open.includes("FIRST THINK") && open.includes("SECOND THINK"), open);
+  }
+
   console.log(failures === 0 ? "PASS: collapse replay" : `FAILURES: ${failures}`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => { console.error("FATAL", e); process.exitCode = 1; });

@@ -993,8 +993,9 @@ function clickFirstRow(comp) {
     mk("s2", "echo two");
     openRun(mk("s1", "echo one"));
     check("switch: baseline merges", mk("s1", "echo one").render(90).length === 4, JSON.stringify(mk("s1", "echo one").render(90)));
-    // resume another session: its history renders before session_start
-    await handlers.get("session_before_switch")[0]({ reason: "resume" }, {});
+    // resume another session: teardown arms the rebuild; its history renders
+    // before the new session_start
+    await handlers.get("session_shutdown")[0]({ reason: "resume" }, {});
     const h1 = mk("other1", "echo old one");
     const h2 = mk("other2", "echo old two");
     check("switch: other branch rows stay separate", h1.render(90).length === 1 && h2.render(90).length === 1, `${h1.render(90).length}/${h2.render(90).length}`);
@@ -1028,12 +1029,12 @@ function clickFirstRow(comp) {
       state: {}, cwd: "/repo", executionStarted: true, argsComplete: true, isPartial: false,
       expanded: false, showImages: true, isError: false,
     });
-    await handlers.get("session_start")[0]({}, { hasUI: false, sessionManager: { getEntries: () => [] } });
-    await handlers.get("session_before_tree")[0]({}, {});
+    await handlers.get("session_start")[0]({}, { hasUI: true, sessionManager: { getEntries: () => [] } });
+    await handlers.get("session_tree")[0]({}, { sessionManager: { getEntries: () => [] } });
     const t1 = mk("tree1", "echo branch one");
     const t2 = mk("tree2", "echo branch two");
     check("tree: branch rows stay separate", t1.render(90).length === 1 && t2.render(90).length === 1, `${t1.render(90).length}/${t2.render(90).length}`);
-    await handlers.get("session_tree")[0]({}, {});
+    mod.collapseTick(piT);
     mk("tree3", "echo live one");
     const live = mk("tree3", "echo live one").render(90);
     mk("tree4", "echo live two");
@@ -1072,6 +1073,54 @@ function clickFirstRow(comp) {
     mk("rb2", "echo two");
     const again = mk("rb1", "echo one").render(90);
     check("rebuild: rows keep their own runs", again.length === 4, JSON.stringify(again));
+  }
+
+  // 18d. session_tree plans the NEW branch before its rows render and prunes
+  // the old branch's trace state; the next tick applies the grouped runs.
+  {
+    const mod = await reuseIndex();
+    resetTrace = mod.resetTraceState ?? resetTrace;
+    const tools = new Map();
+    const handlers = new Map();
+    const piTree = {
+      registerTool: (t) => tools.set(t.name, t),
+      registerCommand: () => {},
+      on: (e, h) => { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(h); },
+      getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }),
+    };
+    (mod.default ?? mod)(piTree);
+    const bash = tools.get("bash");
+    const mk = (id, cmd) => bash.renderCall({ command: cmd }, theme, {
+      args: { command: cmd }, toolCallId: id, invalidate: () => {}, lastComponent: undefined,
+      state: {}, cwd: "/repo", executionStarted: true, argsComplete: true, isPartial: false,
+      expanded: false, showImages: true, isError: false,
+    });
+    await handlers.get("session_start")[0]({}, { hasUI: true, sessionManager: { getEntries: () => [] } });
+    mk("oldbranch", "echo old");
+    check("tree prune: old branch registered before navigation", mod.traceEntries.has("oldbranch"), "");
+    const entries = [{
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "ng1", name: "bash", arguments: { command: "echo one" } },
+          { type: "toolCall", id: "ng2", name: "bash", arguments: { command: "echo two" } },
+        ],
+      },
+    }];
+    const sm = { getEntries: () => entries, getBranch: () => entries, buildContextEntries: () => entries };
+    await handlers.get("session_tree")[0]({}, { hasUI: true, sessionManager: sm });
+    check("tree prune: old branch entry dropped on session_tree",
+      !mod.traceEntries.has("oldbranch"), [...mod.traceEntries.keys()].join(","));
+    const g1 = mk("ng1", "echo one");
+    const g2 = mk("ng2", "echo two");
+    check("tree plan: new branch rows render separately before settle",
+      g1.render(90).length === 1 && g2.render(90).length === 1,
+      `${g1.render(90).length}/${g2.render(90).length}`);
+    mod.collapseTick(piTree);
+    openRun(g1);
+    check("tree plan: tick merges the planned contiguous run",
+      g1.render(90).length === 4, JSON.stringify(g1.render(90)));
   }
 
   // 19. sync must not re-serialize args on every render pass (same object
@@ -4082,7 +4131,7 @@ function clickFirstRow(comp) {
     check("huge args line is bounded", plainText(call).length <= 102, String(plainText(call).length));
     wrapped.renderResult(big, { expanded: false, isPartial: false }, realTheme, ctx(false));
     const rest = wrapped.renderCall(longArgs, realTheme, ctx(false));
-    rest.handleMouse({ type: "click", x: 1, y: 0, width: 100, height: 1 });
+    rest.handleMouse({ type: "click", button: "left", x: 1, y: 0, width: 100, height: 1 });
     // First click opens the run; second opens the row's result preview.
     wrapped.renderCall(longArgs, realTheme, ctx(false)).children[1]?.onMouse({ type: "click", button: "left" });
     const shown = plainText(wrapped.renderCall(longArgs, realTheme, ctx(false)).render(100).join("\n"))
@@ -5937,6 +5986,185 @@ function clickFirstRow(comp) {
     check("shutdown clears wrap slot", !(WRAP in g), typeof g[WRAP]);
     check("shutdown clears poll timer", !(POLL in g), typeof g[POLL]);
     check("shutdown clears breathe timer", !(BREATHE in g), typeof g[BREATHE]);
+  }
+
+  // 111. History timing upgrades are observable: they must repair a stamped
+  // entry immediately (even before the next renderCall) and bump its run so
+  // an already-painted header is not left with the reload-age duration.
+  {
+    const traceLib = await jiti.import(path.join(HERE, "trace.ts"));
+    traceLib.resetTraceState();
+    const T0 = 1700000000000;
+    const entry = traceLib.traceUpsert("bash", "timing-upgrade", { name: "bash" });
+    traceLib.traceSync(entry, { command: "sleep 5" }, { executionStarted: true, isPartial: true });
+    traceLib.traceSync(entry, { command: "sleep 5" }, { executionStarted: true, isPartial: false }, undefined, { content: [] });
+    const beforeRev = traceLib.runRevision(entry.runId);
+    check("fallback stamps cover both ends",
+      entry.startedAtSrc === "fallback" && entry.endedAtSrc === "fallback",
+      `${entry.startedAtSrc}/${entry.endedAtSrc}`);
+    traceLib.noteHistoryTimings(new Map([["timing-upgrade", { startedAt: T0, endedAt: T0 + 5000 }]]));
+    check("noteHistoryTimings upgrades an existing entry",
+      entry.startedAt === T0 && entry.endedAt === T0 + 5000 &&
+        entry.startedAtSrc === "history" && entry.endedAtSrc === "history",
+      JSON.stringify({ startedAt: entry.startedAt, endedAt: entry.endedAt, s: entry.startedAtSrc, e: entry.endedAtSrc }));
+    check("history upgrade bumps the run revision",
+      traceLib.runRevision(entry.runId) > beforeRev,
+      `${beforeRev} -> ${traceLib.runRevision(entry.runId)}`);
+    // A traceSync transition that adopts history (including healing a replay
+    // artifact when executionStarted is false) must report changed and bump.
+    traceLib.noteHistoryTimings(new Map([["timing-late", { startedAt: T0, endedAt: T0 + 5000 }]]));
+    const late = traceLib.traceUpsert("bash", "timing-late", { name: "bash" });
+    const lateRev = traceLib.runRevision(late.runId);
+    const changed = traceLib.traceSync(late, { command: "sleep 5" }, {
+      executionStarted: false, isPartial: false, state: { endedAt: T0 + 9999 },
+    }, undefined, { content: [] });
+    check("history adoption reports changed", changed === true, String(changed));
+    check("history adoption bumps in traceSync",
+      traceLib.runRevision(late.runId) > lateRev &&
+        late.startedAt === T0 && late.endedAt === T0 + 5000 &&
+        late.startedAtSrc === "history" && late.endedAtSrc === "history",
+      `${lateRev} -> ${traceLib.runRevision(late.runId)} ${JSON.stringify({ s: late.startedAt, e: late.endedAt, ss: late.startedAtSrc, es: late.endedAtSrc })}`);
+  }
+
+  // 112. applyPlannedRuns must not lose the owner poke handles it clears:
+  // remapping existing pokes lets a re-plan repaint moved owners immediately.
+  {
+    const traceLib = await jiti.import(path.join(HERE, "trace.ts"));
+    traceLib.resetTraceState();
+    const entry = traceLib.traceUpsert("bash", "poke-survive", { name: "bash" });
+    const oldRun = entry.runId;
+    let pokes = 0;
+    traceLib.traceOwnerPoke.set(oldRun, () => { pokes++; });
+    traceLib.applyPlannedRuns([["poke-survive"]]);
+    const newRun = entry.runId;
+    check("re-plan reassigns to a fresh run", newRun !== oldRun, `${oldRun} -> ${newRun}`);
+    check("re-plan preserves the owner poke under its new run",
+      traceLib.traceOwnerPoke.has(newRun), [...traceLib.traceOwnerPoke.keys()].join(","));
+    traceLib.tracePokeOwner(newRun);
+    check("remapped poke reaches the owner", pokes === 1, String(pokes));
+  }
+
+  // 113. Expanded inline preview: clicks below the spliced span are translated
+  // back to Pi's native child coordinates instead of hitting the wrong row.
+  {
+    const labelsLib = await jiti.import(path.join(HERE, "labels.ts"));
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const before = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", { value: 80, configurable: true, writable: true });
+    const realNow = Date.now;
+    const now = 1700000000000;
+    Date.now = () => now;
+    try {
+      const text = "line one\nline two\nline three\nline four";
+      const msg = {
+        role: "assistant", timestamp: now - 1000, stopReason: "stop", durationMs: 1000,
+        content: [{ type: "thinking", thinking: text }, { type: "text", text: "prose line" }],
+      };
+      const textNode = { text: "Thinking...", setText(v) { this.text = v; } };
+      const labelRegion = {
+        onMouse() { return undefined; },
+        child: textNode,
+      };
+      let captured;
+      const row = {
+        lastMessage: msg,
+        hiddenThinkingLabel: "Thinking...",
+        outputPad: 1,
+        isStreaming: false,
+        contentContainer: { children: [labelRegion] },
+        updateContent() {},
+        setHiddenThinkingLabel(label) { row.hiddenThinkingLabel = label; },
+        render() {
+          return ["", " " + row.hiddenThinkingLabel, " prose line"];
+        },
+        handleMouse(event) { captured = event; return { handled: true }; },
+      };
+      labelsLib.setActiveTheme(theme);
+      labelsLib.captureWalkerTui({ children: [row] });
+      labelsLib.setStandaloneThinking(msg, true);
+      labelsLib.reconcileThinkingLabels(piS);
+      const closed = row.render(80).map(plainText);
+      // First click opens the preview; second click expands the full text.
+      row.handleMouse({ type: "click", button: "left", x: 0, y: 1, width: 80, height: closed.length });
+      const preview = row.render(80).map(plainText);
+      check("inline preview replaces the label line",
+        preview.some((line) => line.includes("line one")) && preview.length === 3,
+        JSON.stringify(preview));
+      // Click the swapped preview line (same y as the label) to expand.
+      row.handleMouse({ type: "click", button: "left", x: 0, y: 1, width: 80, height: preview.length });
+      const expanded = row.render(80);
+      const labelLine = expanded.findIndex((line) => plainText(line).includes("line one"));
+      const proseLine = expanded.findIndex((line) => plainText(line).includes("prose line"));
+      check("inline expansion grows the row", labelLine >= 0 && proseLine > labelLine + 1,
+        JSON.stringify(expanded.map(plainText)));
+      const nativeProseY = 2; // native layout: spacer, label, prose
+      captured = undefined;
+      row.handleMouse({ type: "click", button: "left", x: 0, y: proseLine, width: 80, height: expanded.length });
+      check("click below expanded inline text routes to the native child",
+        captured?.y === nativeProseY, JSON.stringify({ captured, proseLine }));
+    } finally {
+      Date.now = realNow;
+      labelsLib.setActiveTheme(undefined);
+      if (before === undefined) delete process.stdout.columns;
+      else Object.defineProperty(process.stdout, "columns", { value: before, configurable: true, writable: true });
+    }
+  }
+
+  // 114. Expanded Markdown re-renders on a theme switch even when Pi's theme
+  // Proxy keeps the same identity and only swaps the palette behind it.
+  {
+    const labelsLib = await jiti.import(path.join(HERE, "labels.ts"));
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const before = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", { value: 80, configurable: true, writable: true });
+    let palette = "\x1b[31m";
+    const mutable = {
+      fg: (_c, t) => `${palette}${t}\x1b[39m`,
+      bg: (_c, t) => `${palette}${t}\x1b[49m`,
+      bold: (t) => `\x1b[1m${t}\x1b[22m`,
+      italic: (t) => `\x1b[3m${t}\x1b[23m`,
+      style: (t) => t,
+    };
+    try {
+      const msg = {
+        role: "assistant", timestamp: 1700000000000, stopReason: "stop", durationMs: 1000,
+        content: [{ type: "thinking", thinking: "# Heading\nbody paragraph" }],
+      };
+      const row = new agent.AssistantMessageComponent(undefined, true, undefined, "Thinking...", 1, []);
+      row.updateContent(msg, false);
+      labelsLib.setActiveTheme(mutable);
+      labelsLib.captureWalkerTui({ children: [row] });
+      labelsLib.setStandaloneThinking(msg, true);
+      labelsLib.reconcileThinkingLabels(piS);
+      row.handleMouse({ type: "click", button: "left", y: 1, width: 80, height: 2 });
+      row.handleMouse({ type: "click", button: "left", y: 2, width: 80, height: 4 });
+      const first = row.render(80).join("\n");
+      check("expanded thinking uses the first palette", first.includes("\x1b[31m"),
+        JSON.stringify(row.render(80).map(plainText)));
+      palette = "\x1b[32m";
+      const second = row.render(80).join("\n");
+      check("expanded thinking invalidates on palette change",
+        second.includes("\x1b[32m") && !second.includes("\x1b[31m"),
+        JSON.stringify(row.render(80).map(plainText)));
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      if (before === undefined) delete process.stdout.columns;
+      else Object.defineProperty(process.stdout, "columns", { value: before, configurable: true, writable: true });
+    }
+  }
+
+  // 115. Narrow standalone labels keep the marker + `N thinking` identity and
+  // fit the budget instead of being middle-truncated into an unowned label.
+  {
+    const labelsLib = await jiti.import(path.join(HERE, "labels.ts"));
+    const tui = await jiti.import("@earendil-works/pi-tui");
+    const narrow = labelsLib.standaloneThinkingLabel(12, 114000, 16);
+    check("narrow standalone label keeps its block identity",
+      narrow.startsWith("▸12 thinking") && tui.visibleWidth(narrow) <= 16, JSON.stringify(narrow));
+    const tiny = labelsLib.standaloneThinkingLabel(2, undefined, 20);
+    check("settled standalone label without duration has no padding tail",
+      tiny === "▸2 thinking", JSON.stringify(tiny));
   }
 
   if (failures > 0) {

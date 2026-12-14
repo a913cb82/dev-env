@@ -8,11 +8,12 @@
  * own message: no prototype patching, no Pi changes. If the tree shape ever
  * stops matching, everything below bails to stock behavior (never throws).
  */
-import { Container, type Component } from "@earendil-works/pi-tui";
-import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, wheelFrameAt } from "./logic.js";
+import { Container, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, truncateMiddle, wheelFrameAt } from "./logic.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { currentColumns, isHiddenThinking, liveOutputPad } from "./settings.js";
 import { CollapsedLine, cachedThinkingMarkdown, dimText as dim, quietText as quiet, type MarkdownSlot } from "./line.js";
+import { isHiddenThinkingRegion } from "./tree.js";
 
 /** Widget key for the invisible handle holder (renders zero lines). */
 export const WALKER_KEY = "collapse-thinking-walker";
@@ -35,8 +36,109 @@ interface LabeledFor {
   message: unknown;
   width: number | undefined;
   pad: number;
+  label?: unknown;
+  standalone?: boolean;
 }
 let labeledFor = new WeakMap<object, LabeledFor>();
+
+/** Rows whose current hidden label was written by this extension (or whose
+ *  label ownership was proven by writing one). Detach uses this identity
+ *  instead of matching a fixed prefix of the raw preview: middle truncation
+ *  at narrow widths made the text heuristic reject our own label. */
+let managedLabels = new WeakMap<object, { message?: unknown }>();
+
+/** Rows that were partially detached: their thinking children were removed
+ *  while their prose remains mounted. Pi rebuilds children on resize,
+ *  invalidate and visibility changes; these rows must not be relabelled
+ *  through Pi's setter (which would recreate the hidden label) and must
+ *  strip any re-added hidden-thinking child before the next frame. */
+let partialDetachedRows = new WeakMap<object, { message?: unknown }>();
+
+/** Rows whose labels were written by writeStandaloneLabel. Ownership is
+ *  explicit: a normal preview whose thinking text starts with
+ *  `▸1 thinking` must not be mistaken for a standalone block, and narrow
+ *  truncated labels must remain ours. */
+let standaloneOwned = new WeakSet<object>();
+
+export function noteCollapseManagedRow(row: unknown, message?: unknown): void {
+  try {
+    if (!row || typeof row !== "object") return;
+    managedLabels.set(row, { message });
+  } catch {
+    // Cosmetic only.
+  }
+}
+
+export function isPartialDetachedRow(row: unknown): boolean {
+  return !!row && typeof row === "object" && partialDetachedRows.has(row);
+}
+
+export function setPartialDetachedRow(row: unknown, message?: unknown): void {
+  try {
+    if (!row || typeof row !== "object") return;
+    partialDetachedRows.set(row, { message });
+  } catch {
+    // Cosmetic only.
+  }
+}
+
+export function clearPartialDetachedRow(row: unknown): void {
+  try {
+    if (row && typeof row === "object") partialDetachedRows.delete(row);
+  } catch {
+    // Cosmetic only.
+  }
+}
+
+/** Remove Pi's hidden-thinking children from a row we intentionally detached
+ *  partially. Called before a frame after Pi rebuilt the row's children. */
+export function healPartialDetachedRow(row: unknown): number {
+  try {
+    if (!isPartialDetachedRow(row)) return 0;
+    const container = (row as { contentContainer?: { children?: unknown[]; removeChild?: (c: unknown) => void } })?.contentContainer;
+    if (!container || !Array.isArray(container.children) || typeof container.removeChild !== "function") return 0;
+    const kids = container.children.filter((child) => isHiddenThinkingRegion(child));
+    let removed = 0;
+    for (const kid of kids) {
+      try {
+        container.removeChild(kid);
+        removed++;
+      } catch {
+        break;
+      }
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+/** Ownership proof for a row label. The managed map is the primary evidence;
+ *  the label checks keep synthetic/test rows and pre-map rows working. */
+export function isCollapseManagedLabel(
+  row: unknown,
+  message: unknown,
+  text: string,
+  pi?: ExtensionAPI,
+): boolean {
+  try {
+    if (!row || typeof row !== "object") return false;
+    const managed = managedLabels.get(row);
+    if (managed && (message === undefined || managed.message === message)) return true;
+    const raw = (row as { hiddenThinkingLabel?: unknown }).hiddenThinkingLabel;
+    const label = typeof raw === "string" ? stripAnsi(raw) : "";
+    if (!label) return false;
+    if (STANDALONE_THINKING_LABEL.test(label)) return true;
+    const stem = thinkingPreview(text, 240).slice(0, 20).trim();
+    if (stem && label.includes(stem)) return true;
+    const expected = stripAnsi(
+      thinkingLabelForWidth(text, currentColumns(), liveOutputPad(pi ?? ({} as ExtensionAPI))),
+    ).trim();
+    return !!expected && label.trim() === expected;
+  } catch {
+    return false;
+  }
+}
 
 /** Last full scan of thinking rows, reused by the per-delta streaming path.
  *  Walking the whole transcript on every token is O(all components); the
@@ -65,6 +167,9 @@ let liveHostedRows = new WeakSet<object>();
 interface StandaloneView {
   open: boolean;
   expanded: boolean;
+  /** Identity of the message this view belongs to; a reused Pi row starts
+   *  collapsed for its new message. */
+  message?: unknown;
   /** Reused expanded Markdown: a fresh instance per frame re-parsed the
    *  whole thinking block (4ms at 4KB, 17ms at 41KB). */
   markdown?: MarkdownSlot;
@@ -199,9 +304,13 @@ export function refreshThinkingRows(): number {
  *  render test starts from a known world. Production never calls it. */
 export function resetLabelsState(): void {
   capturedTui = undefined;
+  managedLabels = new WeakMap<object, { message?: unknown }>();
+  partialDetachedRows = new WeakMap<object, { message?: unknown }>();
+  standaloneOwned = new WeakSet<object>();
+  regionInstalls = new WeakMap<object, { pi: ExtensionAPI; original?: (event: any) => unknown }>();
+  rowColumns = new WeakMap<object, { cols: number; pad: number; message: unknown; label: unknown }>();
   walkStatus = "inactive (no TUI handle)";
   labeledFor = new WeakMap<object, LabeledFor>();
-  rowColumns = new WeakMap<object, number>();
   streamLabelAt = new WeakMap<object, number>();
   streamWrites = 0;
   standaloneMessages = new WeakSet<object>();
@@ -249,13 +358,23 @@ export function standaloneThinkingLabel(
   // run header; settled it keeps the static `▸`.
   const marker = live ? WHEEL_FRAMES[wheelFrameAt()]! : "▸";
   const left = `${marker}${count} thinking`;
-  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) return left;
-  return padLabel(left, formatRunDuration(durationMs), width);
+  const budget = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 77;
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return visibleWidth(left) <= budget ? left : truncateMiddle(left, budget);
+  }
+  const right = formatRunDuration(durationMs);
+  if (visibleWidth(left) + 1 + visibleWidth(right) <= budget) return padLabel(left, right, budget);
+  // Preserve the marker + `N thinking` identifier; only the duration shrinks
+  // (or disappears) when the pane is too narrow.
+  const room = budget - visibleWidth(left) - 1;
+  if (room >= 1) return `${left} ${truncateMiddle(right, room)}`;
+  return visibleWidth(left) >= 4 && budget >= 4 ? truncateMiddle(left, budget) : left;
 }
 
 /** Standalone thinking labels are already blocks: the row-rail pass must not
  *  add a second wheel/marker in the pad cell. */
-export const STANDALONE_THINKING_LABEL = /^\s*(?:▸|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])\d+ thinking\b/;
+const WHEEL_GLYPH_CLASS = WHEEL_FRAMES.map((glyph) => glyph.replace(/[\\\]\[]/g, "\\$&")).join("");
+export const STANDALONE_THINKING_LABEL = new RegExp(`^\\s*(?:▸|[${WHEEL_GLYPH_CLASS}])\\d+ thinking\\b`);
 
 export function walkerStatus(): string {
   return walkStatus;
@@ -422,8 +541,7 @@ function railLines(lines: string[], row: any, pi: ExtensionAPI): string[] {
       const streaming = (row as { isStreaming?: unknown })?.isStreaming === true;
       // A standalone thinking already carries its own `▸` marker in the
       // label; adding a rail would double the marker.
-      const rowLabel = String((row as { hiddenThinkingLabel?: unknown })?.hiddenThinkingLabel ?? "");
-      if (STANDALONE_THINKING_LABEL.test(rowLabel)) return lines;
+      if (rowHasStandaloneLabel(row)) return lines;
       const glyph = streaming ? WHEEL_FRAMES[wheelFrameAt()]! : ROW_RAIL;
       const out = lines.slice();
       // One row can carry several hidden-thinking lines (thinking -> tool ->
@@ -450,7 +568,6 @@ interface StandaloneInfo {
   runs: number;
   complete: boolean;
   duration?: number;
-  text: string;
 }
 
 /** The block's own clock: message timestamp to durationMs (settled) or to
@@ -465,7 +582,8 @@ function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
     ? msg.timestamp
     : undefined;
   let seen = standaloneSeen.get(message as object);
-  const complete = msg?.stopReason != null && msg.stopReason !== "pending";
+  const stop = msg?.stopReason;
+  const complete = typeof stop === "string" && stop !== "" && stop !== "pending" && stop !== "length";
   if (!seen) {
     seen = { first: start ?? now, streaming: !complete };
     standaloneSeen.set(message as object, seen);
@@ -483,7 +601,7 @@ function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
   const duration = stated ?? (seen.done !== undefined
     ? Math.max(0, seen.done - seen.first)
     : complete ? undefined : Math.max(0, now - seen.first));
-  return { runs, complete, duration, text: extractThinkingText(message as { role?: unknown; content?: unknown }) ?? "" };
+  return { runs, complete, duration };
 }
 
 /** Write the collapsed form for a standalone thinking, streaming or
@@ -501,6 +619,12 @@ function writeStandaloneLabel(
     const info = standaloneInfo(message, nowMs);
     const label = standaloneThinkingLabel(Math.max(1, info.runs), info.duration, labelBudget(width, pad), !info.complete);
     if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
+    noteCollapseManagedRow(row, message);
+    try {
+      if (row && typeof row === "object") standaloneOwned.add(row);
+    } catch {
+      // Cosmetic only.
+    }
     // writeLabel can fall back to setHiddenThinkingLabel, which rebuilds the
     // content tree and its label MouseRegion. Re-patch after the write.
     if (pi) installStandaloneRegion(row, pi);
@@ -514,13 +638,18 @@ function writeStandaloneLabel(
  *  (or replaced by a Pi rebuild); route the label click to the block instead
  *  of Pi's native full-text expansion. */
 const STANDALONE_REGION = Symbol("collapseStandaloneRegion");
+let regionInstalls = new WeakMap<object, { pi: ExtensionAPI; original?: (event: any) => unknown }>();
 function standaloneLabelRegion(row: any): any {
   const children = row?.contentContainer?.children;
   if (!Array.isArray(children)) return undefined;
+  const expected = stripAnsi(String(row?.hiddenThinkingLabel ?? "")).trim();
   for (const child of children) {
+    if (!isHiddenThinkingRegion(child)) continue;
     const text = (child as any)?.child;
     if (typeof text?.text !== "string") continue;
-    if (STANDALONE_THINKING_LABEL.test(stripAnsi(text.text))) return child;
+    const rendered = stripAnsi(text.text);
+    if (expected && rendered.includes(expected)) return child;
+    if (!managedLabels.has(row) && STANDALONE_THINKING_LABEL.test(rendered)) return child;
   }
   return undefined;
 }
@@ -528,22 +657,34 @@ function standaloneLabelRegion(row: any): any {
 function installStandaloneRegion(row: any, pi: ExtensionAPI): boolean {
   try {
     const region = standaloneLabelRegion(row);
-    if (!region || region[STANDALONE_REGION] === true) return false;
-    const original = typeof region.onMouse === "function" ? region.onMouse : undefined;
+    if (!region) return false;
+    const prior = regionInstalls.get(region);
+    if (prior && prior.pi === pi) return false;
+    const original = prior ? prior.original :
+      (typeof region.onMouse === "function" ? region.onMouse : undefined);
     region.onMouse = (event: any): unknown => {
-      if (event?.type === "click" && event?.button === "left" &&
-          rowHasStandaloneLabel(row) &&
-          (standaloneEligible(row, pi) || standaloneInlineApplicable(row, pi))) {
-        const view = standaloneView(row);
-        view.open = true;
-        view.expanded = false;
-        installRowRail(row, pi);
-        requestRowRender();
-        return { handled: true };
+      try {
+        if (event?.type === "click" && event?.button === "left" &&
+            rowHasStandaloneLabel(row) &&
+            (standaloneEligible(row, pi) || standaloneInlineApplicable(row, pi))) {
+          const view = standaloneView(row, (row as any)?.lastMessage);
+          view.open = true;
+          view.expanded = false;
+          installRowRail(row, pi);
+          requestRowRender();
+          return { handled: true };
+        }
+      } catch {
+        // Fail open to Pi's stock click handler.
       }
-      return original ? original(event) : undefined;
+      try {
+        return original ? original(event) : undefined;
+      } catch {
+        return undefined;
+      }
     };
-    region[STANDALONE_REGION] = true;
+    region[STANDALONE_REGION] = pi;
+    regionInstalls.set(region, { pi, original });
     return true;
   } catch {
     return false;
@@ -564,6 +705,7 @@ function writeLabel(row: any, label: string): boolean {
     if (typeof old === "string" && old !== "" && old !== label && Array.isArray(children)) {
       let hit = 0;
       for (const child of children) {
+        if (!isHiddenThinkingRegion(child)) continue;
         const text = (child as any)?.child;
         if (!text || typeof text.setText !== "function" || typeof text.text !== "string") continue;
         const at = text.text.indexOf(old);
@@ -579,7 +721,17 @@ function writeLabel(row: any, label: string): boolean {
   } catch {
     // Fall through: Pi's setter always works.
   }
-  row.setHiddenThinkingLabel(label);
+  if (partialDetachedRows.has(row)) {
+    // Already partially detached: update the field without asking Pi to
+    // rebuild children (which would recreate the hidden thinking row).
+    row.hiddenThinkingLabel = label;
+    return true;
+  }
+  try {
+    row.setHiddenThinkingLabel(label);
+  } catch {
+    return false;
+  }
   return false;
 }
 
@@ -595,33 +747,39 @@ export function restoreThinkingLabel(row: unknown, pi: ExtensionAPI): void {
     const width = currentColumns();
     const pad = liveOutputPad(pi);
     installRowRail(row, pi);
+    const before = row.hiddenThinkingLabel;
+    try { standaloneOwned.delete(row); } catch { /* cosmetic */ }
     if (rowIsStreaming(row) || standaloneMessages.has(message)) {
       writeStandaloneLabel(row, message, width, pad, undefined, pi);
+      if (row.hiddenThinkingLabel !== before) requestRowRender();
       return;
     }
     const label = thinkingLabelForWidth(thinking, width, pad);
-    if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
-    labeledFor.set(row, { message, width, pad });
+    if (row.hiddenThinkingLabel !== label) {
+      writeLabel(row, label);
+      requestRowRender();
+    }
+    noteCollapseManagedRow(row, message);
+    labeledFor.set(row, { message, width, pad, label: row.hiddenThinkingLabel, standalone: false });
   } catch {
     // Fail-open: the poll's reconcile labels it.
   }
 }
 
-/** Columns each row's label was last built for. A render is the only place
- *  that learns about a resize (Pi has no resize event), so the row's own
- *  render relabels for the new width before the frame is drawn. */
-let rowColumns = new WeakMap<object, number>();
+/** Last width/message/label each row was rendered with. A render is the only
+ *  place that learns about a resize (Pi has no resize event), so the row's
+ *  own render repairs the label before the frame is drawn. The message and
+ *  actual label are part of the cache key: a visibility toggle or Pi rebuild
+ *  at the same width must not be mistaken for a steady row. */
+let rowColumns = new WeakMap<object, { cols: number; pad: number; message: unknown; label: unknown }>();
 
-/** Relabel one row in place when the terminal width changed since its last
- *  render. Runs before the row renders, so the resize frame is already
- *  correct instead of waiting for the 1s poll. */
+/** Relabel one row in place when the terminal width, message or label state
+ *  changed since its last render. Runs before the row renders, so the resize
+ *  frame is already correct instead of waiting for the 1s poll. */
 function maybeRelabel(row: any, pi: ExtensionAPI): void {
   try {
     const cols = currentColumns();
     if (cols === undefined) return;
-    const seen = rowColumns.get(row);
-    rowColumns.set(row, cols);
-    if (seen === cols) return;
     if (!isHiddenThinking(pi)) return;
     if (isRowLiveHosted(row)) return;
     const message = row.lastMessage;
@@ -629,6 +787,9 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
     const thinking = extractThinkingText(message);
     if (!thinking) return;
     const pad = liveOutputPad(pi);
+    const cached = rowColumns.get(row);
+    if (cached && cached.cols === cols && cached.pad === pad && cached.message === message &&
+        cached.label === row.hiddenThinkingLabel) return;
     // A standalone or still-streaming thinking wears the `N thinking` block
     // label; the preview belongs inside an opened run and must not replace
     // the block on a resize render.
@@ -636,21 +797,31 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
         (rowHasStandaloneLabel(row) && standaloneEligible(row, pi))) {
       setStandaloneThinking(message, true);
       writeStandaloneLabel(row, message, cols, pad, undefined, pi);
+      rowColumns.set(row, { cols, pad, message, label: row.hiddenThinkingLabel });
       return;
     }
     const label = thinkingLabelForWidth(thinking, cols, pad);
-    if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
-    labeledFor.set(row, { message, width: cols, pad });
+    if (isPartialDetachedRow(row)) row.hiddenThinkingLabel = label;
+    else if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
+    try { standaloneOwned.delete(row); } catch { /* cosmetic */ }
+    noteCollapseManagedRow(row, message);
+    labeledFor.set(row, { message, width: cols, pad, label: row.hiddenThinkingLabel, standalone: false });
+    rowColumns.set(row, { cols, pad, message, label: row.hiddenThinkingLabel });
   } catch {
     // Fail-open: the poll relabels on its next pass.
   }
 }
 
-function standaloneView(row: object): StandaloneView {
+function standaloneView(row: object, message?: unknown): StandaloneView {
   let view = standaloneViews.get(row);
   if (!view) {
-    view = { open: false, expanded: false };
+    view = { open: false, expanded: false, message };
     standaloneViews.set(row, view);
+  } else if (message !== undefined && view.message !== message) {
+    view.open = false;
+    view.expanded = false;
+    view.markdown = undefined;
+    view.message = message;
   }
   return view;
 }
@@ -661,7 +832,12 @@ function standaloneView(row: object): StandaloneView {
  *  to Pi's native label click (full Markdown, no block chrome). */
 function rowHasStandaloneLabel(row: any): boolean {
   const label = row?.hiddenThinkingLabel;
-  return typeof label === "string" && STANDALONE_THINKING_LABEL.test(label);
+  if (typeof label !== "string" || label === "") return false;
+  if (row && typeof row === "object" && standaloneOwned.has(row)) return true;
+  // Synthetic rows / pre-ownership callers: a regex match proves ownership
+  // only when no managed preview label was written for this row.
+  if (row && typeof row === "object" && managedLabels.has(row)) return false;
+  return STANDALONE_THINKING_LABEL.test(label);
 }
 
 /** Structural eligibility for the custom block, before ownership. */
@@ -696,6 +872,12 @@ function standaloneCandidate(row: any, pi?: ExtensionAPI): boolean {
   }
 }
 
+function rowOutputPad(row: any, pi?: ExtensionAPI): number {
+  const own = row?.outputPad;
+  if (typeof own === "number" && Number.isFinite(own) && own >= 0) return Math.floor(own);
+  return liveOutputPad(pi ?? ({} as ExtensionAPI));
+}
+
 /** Block lines for a standalone thinking row. Mirrors paintTrace's shape:
  *  the header keeps the top, one preview or the expanded text follows, and
  *  the footer closes it. Returns undefined when the row is not eligible or
@@ -712,9 +894,9 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   if (!standaloneCandidate(row, pi)) return undefined;
   const message = row.lastMessage;
   const info = standaloneInfo(message);
-  const view = standaloneView(row);
+  const view = standaloneView(row, message);
   const theme = activeTheme() ?? plainTheme;
-  const pad = liveOutputPad(pi ?? ({} as ExtensionAPI));
+  const pad = rowOutputPad(row, pi);
   const live = !info.complete;
   const time = info.duration === undefined ? "" : formatRunDuration(info.duration);
   const right = time ? dim(theme, time) : "";
@@ -733,12 +915,14 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   const lines = ["", ...header.render(width)];
   if (!view.open) return lines;
   if (view.expanded) {
+    const text = extractThinkingText(message) ?? "";
     view.markdown ??= {};
-    lines.push(...cachedThinkingMarkdown(view.markdown, info.text, pad, theme).render(width));
+    lines.push(...cachedThinkingMarkdown(view.markdown, text, pad, theme).render(width));
   } else {
+    const text = extractThinkingText(message) ?? "";
     const preview = new CollapsedLine(
-      quiet(theme, thinkingPreview(info.text, 240)),
-      dim(theme, formatCharCount(info.text.length)),
+      quiet(theme, thinkingPreview(text, 240)),
+      dim(theme, formatCharCount(text.length)),
       pad,
       theme,
       live,
@@ -787,6 +971,32 @@ function standaloneInlineApplicable(row: any, pi?: ExtensionAPI): boolean {
  *  the R9 layout is byte-identical; open swaps in the preview or the full
  *  text). Returns the lines plus the swapped span for click routing, or
  *  undefined to fall back to stock + rail. */
+function oscMarkers(line: string): { leading: string; trailing: string } {
+  const re = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+  const found: Array<{ start: number; end: number; text: string }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(line)) !== null) {
+    found.push({ start: match.index, end: match.index + match[0].length, text: match[0] });
+    if (match[0].length === 0) re.lastIndex++;
+  }
+  let headEnd = 0;
+  let leading = "";
+  for (const marker of found) {
+    if (marker.start !== headEnd) break;
+    leading += marker.text;
+    headEnd = marker.end;
+  }
+  let tailStart = line.length;
+  let trailing = "";
+  for (let i = found.length - 1; i >= 0; i--) {
+    const marker = found[i]!;
+    if (marker.end !== tailStart || marker.start < headEnd) break;
+    trailing = marker.text + trailing;
+    tailStart = marker.start;
+  }
+  return { leading, trailing };
+}
+
 function standaloneInlineRender(
   row: any,
   width: number,
@@ -798,16 +1008,19 @@ function standaloneInlineRender(
     const message = (row as { lastMessage?: unknown }).lastMessage as {
       role?: unknown; content?: unknown; stopReason?: unknown;
     };
-    const text = extractThinkingText(message);
-    if (!text) return undefined;
-    const pad = typeof (row as { outputPad?: unknown }).outputPad === "number"
-      ? (row as { outputPad: number }).outputPad
-      : liveOutputPad(pi);
+    const pad = rowOutputPad(row, pi);
+    const view = standaloneView(row, message);
+    // Closed streaming inline rows still breathe: refresh the label so the
+    // wheel/elapsed clock advance between model deltas.
+    if (!view.open && (row as { isStreaming?: unknown }).isStreaming === true) {
+      writeStandaloneLabel(row, message, width, pad, Date.now(), pi);
+    }
     const lines = railLines(renderOrig(), row, pi);
     const found = findLabelLine(lines, row?.hiddenThinkingLabel, pad);
     if (!found) return undefined;
-    const view = standaloneView(row);
     if (!view.open) return { lines, start: found.index, end: found.index + 1 };
+    const text = extractThinkingText(message);
+    if (!text) return undefined;
     const theme = activeTheme() ?? plainTheme;
     const streaming = (row as { isStreaming?: unknown }).isStreaming === true ||
       message.stopReason == null || message.stopReason === "pending";
@@ -825,10 +1038,17 @@ function standaloneInlineRender(
       );
       swap = preview.render(width);
     }
+    // Preserve OSC 133 zone markers carried by the label line (a message
+    // whose last block is thinking carries its zone end on that line).
+    const original = lines[found.index] ?? "";
+    const { leading, trailing } = oscMarkers(original);
+    const replacement = [...swap];
+    if (leading && replacement.length > 0) replacement[0] = leading + replacement[0];
+    if (trailing && replacement.length > 0) replacement[replacement.length - 1] += trailing;
     return {
-      lines: [...lines.slice(0, found.index), ...swap, ...lines.slice(found.index + 1)],
+      lines: [...lines.slice(0, found.index), ...replacement, ...lines.slice(found.index + 1)],
       start: found.index,
-      end: found.index + swap.length,
+      end: found.index + replacement.length,
     };
   } catch {
     return undefined;
@@ -864,6 +1084,7 @@ interface RailShadow {
   originalRender: unknown;
   shadowHandle?: (event: any) => unknown;
   originalHandle?: unknown;
+  pi?: ExtensionAPI;
 }
 /** The exact shadow functions installed per row, so a Pi rebuild that
  *  replaces them can be detected and healed instead of trusting the marker. */
@@ -884,12 +1105,14 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
     const currentHandle = target.handleMouse;
     const renderIntact = !!prior && currentRender === prior.shadowRender;
     const handleIntact = !!prior && currentHandle === prior.shadowHandle;
-    if (target[RAILED] === true && renderIntact && handleIntact) return false;
+    const samePi = !prior || prior.pi === pi;
+    if (target[RAILED] === true && renderIntact && handleIntact && samePi) return false;
     const renderBase = renderIntact ? prior!.originalRender : currentRender;
     if (typeof renderBase !== "function") return false;
     const orig = renderBase.bind(row);
     const shadowRender = (width: number): string[] => {
       maybeRelabel(row, pi);
+      healPartialDetachedRow(row);
       const block = standaloneLines(row, width, pi);
       if (block) return block;
       const inline = standaloneInlineRender(row, width, pi, () => orig(width));
@@ -918,24 +1141,32 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
           const inline = standaloneInlineRender(row, width, pi, () => orig(width));
           if (!inline) return handle(event);
           const y = typeof event.y === "number" ? event.y : -1;
-          if (y < inline.start || y >= inline.end) return handle(event);
-          const view = standaloneView(row);
-          if (!view.open) {
-            view.open = true;
-            view.expanded = false;
-          } else if (!view.expanded) {
-            view.expanded = true;
-          } else {
-            view.open = false;
-            view.expanded = false;
+          if (y >= inline.start && y < inline.end) {
+            const view = standaloneView(row, (row as any)?.lastMessage);
+            if (!view.open) {
+              view.open = true;
+              view.expanded = false;
+            } else if (!view.expanded) {
+              view.expanded = true;
+            } else {
+              view.open = false;
+              view.expanded = false;
+            }
+            requestRowRender();
+            return { handled: true };
           }
-          requestRowRender();
-          return { handled: true };
+          // Lines below an expanded inline preview are shifted by the splice
+          // delta; translate back to Pi's native child coordinates.
+          const delta = inline.end - inline.start - 1;
+          if (delta > 0 && y >= inline.end) {
+            return handle({ ...(event as Record<string, unknown>), y: y - delta });
+          }
+          return handle(event);
         }
         const lines = standaloneLines(row, width, pi);
         if (!lines) return handle(event);
         const y = typeof event.y === "number" ? event.y : -1;
-        const view = standaloneView(row);
+        const view = standaloneView(row, (row as any)?.lastMessage);
         if (!view.open) {
           if (y === 0) return { handled: true };
           if (y === 1) {
@@ -972,6 +1203,7 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
       originalRender: renderBase,
       shadowHandle,
       originalHandle: handleBase,
+      pi,
     });
     target[RAILED] = true;
     return true;
@@ -1016,36 +1248,46 @@ export function reconcileThinkingLabels(pi: ExtensionAPI): number {
     const pad = liveOutputPad(pi);
     let labeled = 0;
     for (const row of rows) {
-      const message = row.lastMessage as { role?: unknown; content?: unknown };
-      if (message?.role !== "assistant") continue;
-      if (isRowLiveHosted(row)) continue;
-      const streaming = rowIsStreaming(row);
-      // Keep the old ownership rule for marked/streaming rows; a stale
-      // standalone label only counts when the row is still structurally
-      // eligible (never on prose or an unsafe stop).
-      const standalone = standaloneMessages.has(message as object) || streaming ||
-        (rowHasStandaloneLabel(row) && standaloneEligible(row, pi));
-      if (standalone) setStandaloneThinking(message, true);
-      // Cache hit first: a steady row costs one WeakMap read per pass, not
-      // a rail install. The rail was installed when the label was written.
-      const cached = labeledFor.get(row);
-      if (!standalone && cached && cached.message === message &&
-          cached.width === width && cached.pad === pad) continue;
-      installRowRail(row, pi);
-      if (standalone) {
-        writeStandaloneLabel(row, message, width, pad, undefined, pi);
+      try {
+        const message = row.lastMessage as { role?: unknown; content?: unknown };
+        if (message?.role !== "assistant") continue;
+        if (isRowLiveHosted(row)) continue;
+        const streaming = rowIsStreaming(row);
+        // Keep the old ownership rule for marked/streaming rows; a stale
+        // standalone label only counts when the row is still structurally
+        // eligible (never on prose or an unsafe stop).
+        const standalone = standaloneMessages.has(message as object) || streaming ||
+          (rowHasStandaloneLabel(row) && standaloneEligible(row, pi));
+        if (standalone) setStandaloneThinking(message, true);
+        // Cache hit first: a steady row costs one WeakMap read per pass, not
+        // a rail install. Verify the actual label too: an external Pi rebuild
+        // can clobber it at the same width/pad.
+        const cached = labeledFor.get(row);
+        if (!standalone && cached && cached.message === message &&
+            cached.width === width && cached.pad === pad &&
+            cached.standalone === false && cached.label === row.hiddenThinkingLabel) continue;
+        installRowRail(row, pi);
+        if (standalone) {
+          writeStandaloneLabel(row, message, width, pad, undefined, pi);
+          labeledFor.set(row, { message, width, pad, label: row.hiddenThinkingLabel, standalone: true });
+          labeled++;
+          continue;
+        }
+        const thinking = extractThinkingText(message);
+        if (!thinking) {
+          labeledFor.set(row, { message, width, pad, label: row.hiddenThinkingLabel, standalone: false });
+          continue;
+        }
+        const label = thinkingLabelForWidth(thinking, width, pad);
+        if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
+        try { standaloneOwned.delete(row); } catch { /* cosmetic */ }
+        noteCollapseManagedRow(row, message);
+        labeledFor.set(row, { message, width, pad, label: row.hiddenThinkingLabel, standalone: false });
         labeled++;
+      } catch {
+        // One hostile row must not stop labels for the rest.
         continue;
       }
-      const thinking = extractThinkingText(message);
-      if (!thinking) {
-        labeledFor.set(row, { message, width, pad });
-        continue;
-      }
-      const label = thinkingLabelForWidth(thinking, width, pad);
-      if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
-      labeledFor.set(row, { message, width, pad });
-      labeled++;
     }
     walkStatus = `active (${rows.length} row(s))`;
     return labeled;
@@ -1137,6 +1379,7 @@ export function reconcileStreamingLabel(
     const pad = liveOutputPad(pi);
     let written = 0;
     for (const row of candidates) {
+      try {
       if (!isThinkingRow(row)) continue;
       if (isRowLiveHosted(row)) {
         // The run's trace owns the live preview; an empty hidden label makes
@@ -1172,6 +1415,10 @@ export function reconcileStreamingLabel(
         streamWrites++;
         written++;
       }
+      } catch {
+        // One malformed row skips; the rest still stream.
+        continue;
+      }
     }
     return written;
   } catch {
@@ -1183,4 +1430,14 @@ export function reconcileStreamingLabel(
  *  Renders nothing; exists only so `captureWalkerTui` runs. */
 export function walkerWidget(): Component {
   return new Container();
+}
+
+/** True for a pure standalone block row (no prose/tools): its custom render
+ *  ignores Pi's child layout, so wrapper spacer surgery is unnecessary. */
+export function isStandaloneBlockRow(row: unknown, pi: ExtensionAPI): boolean {
+  try {
+    return standaloneCandidate(row, pi);
+  } catch {
+    return false;
+  }
 }

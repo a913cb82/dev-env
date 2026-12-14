@@ -26,6 +26,8 @@ export interface CollapseSlots extends CollapseState {
   collapseTraceId?: string;
   /** Theme the cached view was built with; a theme switch rebuilds it. */
   collapseTraceTheme?: unknown;
+  /** Style fingerprint of that theme (Pi's theme Proxy identity is stable). */
+  collapseTraceThemeKey?: string;
 }
 
 /** One entry in a same-turn tool trace. The entry doubles as the stock
@@ -97,6 +99,34 @@ const historyTimings = new Map<string, { startedAt?: number; endedAt?: number }>
 export function noteHistoryTimings(timings: Map<string, { startedAt?: number; endedAt?: number }>): void {
   historyTimings.clear();
   if (timings) for (const [id, t] of timings) historyTimings.set(id, t);
+  // Rebind flows mount and paint history BEFORE session_start recovers the
+  // persisted windows. Upgrade entries that already exist now, not on some
+  // later renderCall that may never come: bump their runs so a header painted
+  // with the reload-age fallback repaints with the true duration.
+  const touched = new Set<number>();
+  for (const entry of traceEntries.values()) {
+    const hist = historyTimings.get(entry.id);
+    if (!hist) continue;
+    let changed = false;
+    if (entry.startedAt === undefined || entry.startedAtSrc === "fallback" || entry.startedAtSrc === undefined) {
+      if (typeof hist.startedAt === "number" &&
+        (entry.startedAt !== hist.startedAt || entry.startedAtSrc !== "history")) {
+        entry.startedAt = hist.startedAt;
+        entry.startedAtSrc = "history";
+        changed = true;
+      }
+    }
+    if (entry.endedAt === undefined || entry.endedAtSrc === "fallback" || entry.endedAtSrc === undefined) {
+      if (typeof hist.endedAt === "number" &&
+        (entry.endedAt !== hist.endedAt || entry.endedAtSrc !== "history")) {
+        entry.endedAt = hist.endedAt;
+        entry.endedAtSrc = "history";
+        changed = true;
+      }
+    }
+    if (changed) touched.add(entry.runId);
+  }
+  for (const runId of touched) bumpRun(runId);
 }
 
 /** One-line timing diagnostics for /collapse: history windows recovered
@@ -230,6 +260,7 @@ export function isTurnCurrent(runId: number): boolean {
  *  world. Exported as a module symbol (not a global) — production code never
  *  calls it. */
 export function resetTraceState(): void {
+  for (const entry of traceEntries.values()) clearEntryTimers(entry);
   traceEntries.clear();
   traceRuns.clear();
   traceOwnerPoke.clear();
@@ -282,7 +313,10 @@ export function toggleRunOpen(runId: number): void {
     // turn the next open into a surprise stock cell or full thinking text.
     for (const id of traceRuns.get(runId) ?? []) {
       const entry = traceEntries.get(id);
-      if (entry) entry.rowOpen = false;
+      if (entry) {
+        entry.rowOpen = false;
+        clearEntryTimers(entry);
+      }
     }
     try {
       runCloseHook?.(runId);
@@ -302,6 +336,26 @@ export function toggleRunOpen(runId: number): void {
 export function entryIsLive(entry: TraceEntry | undefined): boolean {
   if (!entry || entry.isError) return false;
   return entry.isPartial || (!entry.history && !entry.argsComplete && !entry.hasResult);
+}
+
+/** Clear timers a stock renderer may have stashed on this entry (Pi's bash
+ *  timer stores `state.interval` and normally clears it in the stock result
+ *  renderer, which the hidden path never invokes). */
+export function clearEntryTimers(entry: TraceEntry | undefined): void {
+  if (!entry) return;
+  try {
+    const state = entry as unknown as { interval?: unknown };
+    if (state.interval !== undefined) {
+      try {
+        if (typeof clearInterval === "function") clearInterval(state.interval as any);
+      } catch {
+        // Already cleared or a mocked handle.
+      }
+      state.interval = undefined;
+    }
+  } catch {
+    // Cosmetic only.
+  }
 }
 
 export function runHasLive(runId: number): boolean {
@@ -382,6 +436,7 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   const planned = new Set<string>();
   const oldToNew = new Map<number, number[]>();
   const oldOpen = new Set(runOpen);
+  const oldPokes = new Map(traceOwnerPoke);
   traceRuns.clear();
   traceOwnerPoke.clear();
   runTurnSeq.clear();
@@ -441,6 +496,12 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   }
   runOpen.clear();
   for (const runId of carriedOpen) runOpen.add(runId);
+  // A split of an open run leaves only its first target open; rows moved to
+  // a closed target must reset their per-row depth or they open as stock
+  // cells on the next click.
+  for (const entry of traceEntries.values()) {
+    if (!runOpen.has(entry.runId)) entry.rowOpen = false;
+  }
   // traceRunId always names the run the next tool joins. With live entries
   // in flight it must stay on the newest live run, or the next tool opens a
   // second block with no visible message between them (the deferred history
@@ -453,6 +514,17 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   // live tool must start a fresh run.
   if (keepLivePointer && lastLiveRun !== undefined && traceRuns.has(lastLiveRun)) traceRunId = lastLiveRun;
   else traceRunId = allocRunId();
+  // Carry owner invalidate handles across the re-plan before the remap hook
+  // runs: the hook pokes moved live thinking revisions, and an empty map made
+  // those pokes silent until some unrelated interaction triggered a frame.
+  for (const [oldId, poke] of oldPokes) {
+    const targets = oldToNew.get(oldId);
+    if (targets) {
+      for (const newId of targets) if (traceRuns.has(newId)) traceOwnerPoke.set(newId, poke);
+    } else if (traceRuns.has(oldId)) {
+      traceOwnerPoke.set(oldId, poke);
+    }
+  }
   try {
     runRemapHook?.(oldToNew);
   } catch {
@@ -469,6 +541,7 @@ export function pruneTrace(keepIds: ReadonlySet<string>): number {
   let removed = 0;
   for (const id of [...traceEntries.keys()]) {
     if (keepIds.has(id)) continue;
+    clearEntryTimers(traceEntries.get(id));
     traceEntries.delete(id);
     removed++;
   }
@@ -764,13 +837,17 @@ export function traceSync(
   const piState = context?.state as { startedAt?: unknown; endedAt?: unknown } | undefined;
   const hist = historyTimings.get(entry.id);
   if (entry.startedAt === undefined || entry.startedAtSrc !== "pi") {
-    if (typeof piState?.startedAt === "number" && piState.startedAt !== entry.startedAt) {
+    if (typeof piState?.startedAt === "number" &&
+      (piState.startedAt !== entry.startedAt || entry.startedAtSrc !== "pi")) {
       entry.startedAt = piState.startedAt;
       entry.startedAtSrc = "pi";
+      changed = true;
     } else if (entry.startedAt === undefined || entry.startedAtSrc === "fallback" || entry.startedAtSrc === undefined) {
-      if (typeof hist?.startedAt === "number" && hist.startedAt !== entry.startedAt) {
+      if (typeof hist?.startedAt === "number" &&
+        (hist.startedAt !== entry.startedAt || entry.startedAtSrc !== "history")) {
         entry.startedAt = hist.startedAt;
         entry.startedAtSrc = "history";
+        changed = true;
       } else if (entry.startedAt === undefined && flags.executionStarted && !entry.hasResult && result === undefined) {
         // No isPartial gate: stock stamps on the same guard, so a rebuilt
         // component reads ~zero in both — parity keeps the stamp. Only a
@@ -778,6 +855,7 @@ export function traceSync(
         // negative one; see backfillRendererTiming's suppression).
         entry.startedAt = Date.now();
         entry.startedAtSrc = "fallback";
+        changed = true;
       }
     }
   }
@@ -792,21 +870,26 @@ export function traceSync(
   // poisoned pi source heals to history on the next hidden render.
   const piLive = !!flags.executionStarted;
   if (entry.endedAt === undefined || entry.endedAtSrc !== "pi" || !piLive) {
-    if (piLive && typeof piState?.endedAt === "number" && piState.endedAt !== entry.endedAt) {
+    if (piLive && typeof piState?.endedAt === "number" &&
+      (piState.endedAt !== entry.endedAt || entry.endedAtSrc !== "pi")) {
       entry.endedAt = piState.endedAt;
       entry.endedAtSrc = "pi";
+      changed = true;
     } else if (
       entry.endedAt === undefined ||
       entry.endedAtSrc === "fallback" ||
       entry.endedAtSrc === undefined ||
       !piLive
     ) {
-      if (typeof hist?.endedAt === "number" && hist.endedAt !== entry.endedAt) {
+      if (typeof hist?.endedAt === "number" &&
+        (hist.endedAt !== entry.endedAt || entry.endedAtSrc !== "history")) {
         entry.endedAt = hist.endedAt;
         entry.endedAtSrc = "history";
+        changed = true;
       } else if (entry.endedAt === undefined && result !== undefined && (!flags.isPartial || flags.isError)) {
         entry.endedAt = Date.now();
         entry.endedAtSrc = "fallback";
+        changed = true;
       }
     }
   }

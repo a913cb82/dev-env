@@ -77,7 +77,7 @@ import {
   walkerWidget,
   WALKER_KEY,
 } from "./labels.js";
-import { resetWrapState, scheduleWrappingPass, unwrapAll, wrappingPass, wrapStatus } from "./wrap.js";
+import { cancelScheduledWrappingPass, resetWrapState, scheduleWrappingPass, unwrapAll, wrappingPass, wrapStatus } from "./wrap.js";
 export { captureWalkerTui, reconcileStreamingLabel, reconcileThinkingLabels, resetLabelsState, resetWrapState, scheduleWrappingPass, setStandaloneThinking, setThemeProvider, unwrapAll, wrappingPass, wrapStatus };
 /** Test/replay hook: one production poll tick (settle plan, detach,
  *  wrap, relabel). The live loop calls this every second; the headless
@@ -131,7 +131,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 110;
+const COLLAPSE_REVISION = 111;
 
 
 const WRAP_SLOT = "__collapseWrapTool";
@@ -227,29 +227,82 @@ let collapseTickCount = 0;
  *  writes ours, and the next pass lands the detach. */
 let collapseFullPassesLeft = 0;
 
-/** History groups waiting for the post-start render (startup resume only).
- *
- * Initial `pi`/`pi -r` emits session_start BEFORE renderInitialMessages,
- * while rebind flows render BEFORE the start event. Sealing the history
- * phase at start time is correct only when history already rendered: with
- * an empty registry and pending history tools, every history tool would
- * otherwise join one run (rows teleport to the first slot, later slots
- * render empty, and thinking rows glue to the invisible tools). Keep the
- * phase armed and merge once the render lands (next poll tick). */
-let pendingHistoryPlan: string[][] | undefined;
-let pendingHistoryIds: Set<string> | undefined;
+/** History groups waiting for their post-rebuild render. Pi emits session_start
+ * for startup restore and session_tree / session_compact BEFORE rendering the
+ * rebuilt transcript; switch/fork/reload render in a rebind after the old
+ * session_shutdown. Every rebuild source waits here until its tools have
+ * mounted, then applies the plan and seals the history phase. */
+type PendingHistory = {
+  groups: string[][];
+  ids: Set<string>;
+  reason: string;
+  keepLivePointer: boolean;
+  ticks: number;
+};
+let pendingHistory: PendingHistory | undefined;
 
-/** Apply a deferred history plan once its tools have rendered. Returns
- * true when the pending plan settled (applied or discarded). */
-function settlePendingHistoryPlan(): boolean {
+function beginPendingHistory(
+  groups: string[][],
+  ids: Iterable<string>,
+  reason: string,
+  keepLivePointer: boolean,
+): void {
+  pendingHistory = {
+    groups,
+    ids: new Set(ids),
+    reason,
+    keepLivePointer,
+    ticks: 0,
+  };
+}
+
+function clearPendingHistory(): void {
+  pendingHistory = undefined;
+}
+
+/** Plan a history rebuild from the current session manager. Prunes rows and
+ *  detached state outside the branch, restores labels of live hosts that the
+ *  rebuild will discard, and arms the phase for the render that follows.
+ *  Returns the entries/groups so the caller can decide whether to wait. */
+function prepareHistoryRebuild(
+  pi: ExtensionAPI,
+  sm: unknown,
+  reason: string,
+  ownTool: (name: string) => boolean,
+): void {
+  const entries = sessionContextEntries(sm);
+  const groups = planToolRuns(entries, ownTool);
+  const timings = toolTimings(entries);
+  pruneTrace(branchToolIds(entries));
+  noteHistoryTimings(timings);
+  cleanupLiveHosts(pi);
+  pruneDetachState(new Set(traceRuns.keys()));
+  collapseFullPassesLeft = Math.max(collapseFullPassesLeft, 3);
+  armHistoryPhase(reason);
+  const ownGroups = groups.filter((group) => group.length > 0);
+  const ids = ownGroups.flat();
+  if (ids.length > 0) {
+    beginPendingHistory(ownGroups, ids, `${reason}-settled`, false);
+  } else {
+    // No own tools to wait for: the next tick seals the phase. Still keep a
+    // pending marker so the tick knows a rebuild happened and heals rows.
+    beginPendingHistory([], [], `${reason}-settled`, false);
+  }
+}
+
+/** Apply a deferred history plan once its tools have rendered. Returns true
+ * when the pending plan settled (applied or discarded). */
+function settlePendingHistoryPlan(forceForLive = false): boolean {
+  const pending = pendingHistory;
+  if (!pending) return false;
   try {
-    if (!pendingHistoryPlan || !pendingHistoryIds) return false;
-    if (traceEntries.size === 0) return false;
-    let matched = false;
-    for (const id of traceEntries.keys()) {
-      if (pendingHistoryIds.has(id)) {
-        matched = true;
-        break;
+    let matched = pending.ids.size === 0;
+    if (!matched) {
+      for (const id of traceEntries.keys()) {
+        if (pending.ids.has(id)) {
+          matched = true;
+          break;
+        }
       }
     }
     if (matched) {
@@ -259,32 +312,48 @@ function settlePendingHistoryPlan(): boolean {
       // Pi re-invokes their renderers — without this the non-owners keep
       // showing their single row WITH its leading blank (extra spaces
       // between tool calls) instead of going empty.
-      applyPlannedRuns(pendingHistoryPlan, true);
+      applyPlannedRuns(pending.groups, pending.keepLivePointer);
       // No seal boundary: the settle can land mid-turn, and a fresh run id
       // there would split the live segment into adjacent blocks.
-      endHistoryPhase("session-start-restore-done", false);
+      endHistoryPhase(pending.reason, false);
       try {
         pokeAllCollapse();
       } catch {
         // Poke is cosmetic-only; the next repaint converges.
       }
-    } else {
-      // Registry filled with ids the plan never named (e.g. a reload whose
-      // chat was built by the previous activation): the stale plan must not
-      // wipe live runs. Discard it and seal the armed phase.
-      endHistoryPhase("session-start-restore-done");
+      pendingHistory = undefined;
+      return true;
     }
-    pendingHistoryPlan = undefined;
-    pendingHistoryIds = undefined;
-    return true;
-  } catch {
-    pendingHistoryPlan = undefined;
-    pendingHistoryIds = undefined;
+    if (forceForLive) {
+      // A live event arrived before the pending history rows mounted. Sealing
+      // now stops stale history state from swallowing live tools; the plan is
+      // stale (or will be rebuilt by the next session event).
+      endHistoryPhase(`${pending.reason}-live`);
+      pendingHistory = undefined;
+      return true;
+    }
+    // Bound the wait: render is synchronous after the event that armed us,
+    // so a couple of ticks is ample. Never run full healing passes forever
+    // for ids that never appear.
+    pending.ticks++;
+    if (pending.ticks >= 2) {
+      endHistoryPhase(`${pending.reason}-expired`);
+      pendingHistory = undefined;
+      return true;
+    }
     return false;
+  } catch {
+    pendingHistory = undefined;
+    try {
+      endHistoryPhase("pending-history-failed");
+    } catch {
+      // Cosmetic only.
+    }
+    return true;
   }
 }
 
-/** Ask the next poll(s) to run the full healing pass. Events that mount or
+/** Ask the next poll(s) to run the full healing pass./** Ask the next poll(s) to run the full healing pass. Events that mount or
  *  settle rows can leave work that needs the label -> detach convergence
  *  order; idle ticks then stay cheap. */
 function requestHealingPasses(count = 2): void {
@@ -304,7 +373,7 @@ function collapseTick(pi: ExtensionAPI): void {
     const cols = currentColumns();
     const pad = liveOutputPad(pi);
     collapseTickCount++;
-    const fullPass = collapseFullPassesLeft > 0 || settledHistory || pendingHistoryPlan !== undefined ||
+    const fullPass = collapseFullPassesLeft > 0 || settledHistory || pendingHistory !== undefined ||
       hidden !== collapseLastHidden ||
       cols !== collapseLastCols ||
       pad !== collapseLastPad ||
@@ -399,8 +468,14 @@ export default function (pi: ExtensionAPI) {
   } catch {
     // Fixture hosts without a global object: nothing to share.
   }
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event) => {
     try {
+      // A session replacement tears down this runtime and rebinds the new
+      // one, rendering its history before the new session_start. Arm only
+      // here (after a cancellable session_before_* has passed), never on the
+      // before event: a cancelled switch/fork must not split the live run.
+      const reason = (event as { reason?: unknown } | undefined)?.reason;
+      if (typeof reason === "string" && reason !== "quit") armHistoryPhase(`shutdown:${reason}`);
       const g = globalThis as Record<string, unknown>;
       // Only clear state this activation still owns: a newer activation may
       // already have replaced the slot or timer.
@@ -413,6 +488,7 @@ export default function (pi: ExtensionAPI) {
         clearInterval(ownBreatheTimer);
         delete g[BREATHE_SLOT];
       }
+      cancelScheduledWrappingPass();
     } catch {
       // Host without globals: nothing to clear.
     }
@@ -427,8 +503,7 @@ export default function (pi: ExtensionAPI) {
       collapseLastPad = undefined;
       collapseTickCount = 0;
       collapseFullPassesLeft = 0;
-      pendingHistoryPlan = undefined;
-      pendingHistoryIds = undefined;
+      clearPendingHistory();
       setThemeProvider(undefined);
       clearCollapsePokes();
       clearWrappedToolNames();
@@ -533,15 +608,13 @@ export default function (pi: ExtensionAPI) {
       if (entries.length > 0 || typeof reason === "string") pruneTrace(branchToolIds(entries));
       if (traceEntries.size === 0 && groups.some((group) => group.length > 0)) {
         armHistoryPhase("session-start-restore");
-        pendingHistoryPlan = groups;
-        pendingHistoryIds = new Set(groups.flat());
+        beginPendingHistory(groups, groups.flat(), "session-start-restore-done", true);
       } else {
         // History is rendered before this event; keep those entries so their
         // rows stay put, but seal the run so live tools start a fresh trace.
         endHistoryPhase("session-start");
         applyPlannedRuns(groups);
-        pendingHistoryPlan = undefined;
-        pendingHistoryIds = undefined;
+        clearPendingHistory();
       }
       // Recover pre-reload execution windows from persisted message
       // timestamps, so expanding a history row shows its true duration.
@@ -571,6 +644,9 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_start", (event, ctx) => {
     noteTheme(ctx);
     requestHealingPasses(1);
+    // History rendered before this live message must be settled first; an
+    // unmatched stale plan is discarded rather than applied to live tools.
+    settlePendingHistoryPlan(true);
     traceOnMessageStart(event);
     reconcileRows();
     // Shadow the new row before its first content lands: otherwise its
@@ -604,6 +680,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_execution_start", (event, ctx) => {
     noteTheme(ctx);
     requestHealingPasses();
+    settlePendingHistoryPlan(true);
     traceOnToolExecutionStart(event, isOwnTool);
     // The tool component now exists: a live thinking anchored to the
     // previous run can move under its own message's first tool.
@@ -629,27 +706,29 @@ export default function (pi: ExtensionAPI) {
   pi.on("user_bash", () => {
     traceBoundary("user-bash");
   });
-  // Anything that rebuilds the transcript from history arms the history pass.
+  // Compaction replaces the transcript with a summary + kept entries and
+  // clears chatContainer when compaction_end fires after this event. Plan
+  // and prune from the final context now; the render follows synchronously
+  // and the pending plan settles on the next tick (or before a live event).
   pi.on("session_compact", (_event, ctx) => {
-    armHistoryPhase("session-compact");
-    // Compaction replaces the transcript with a summary + kept entries and
-    // clears chatContainer. Without this prune, every compacted-away
-    // entry's args/results/thinking text (and its owner component) lived
-    // until the next session start. The context is already final here;
-    // the UI rebuild follows on compaction_end.
     try {
-      const entries = sessionContextEntries(ctx?.sessionManager);
-      if (entries.length > 0) {
-        pruneTrace(branchToolIds(entries));
-        pruneDetachState(new Set(traceRuns.keys()));
-      }
+      noteTheme(ctx);
+      noteSessionManager(ctx?.sessionManager);
+      prepareHistoryRebuild(pi, ctx?.sessionManager, "session-compact", isOwnTool);
     } catch {
       // Cosmetic only: a missed prune retains memory, never breaks a render.
     }
   });
-  pi.on("session_before_switch", () => armHistoryPhase("session-switch"));
-  pi.on("session_before_fork", () => armHistoryPhase("session-fork"));
-  pi.on("session_before_tree", () => armHistoryPhase("session-tree"));
-  // Completion events seal the pass so live turns merge again.
-  pi.on("session_tree", () => endHistoryPhase("session-tree"));
+  // Tree navigation emits session_tree BEFORE interactive-mode clears the
+  // chat and renders the new branch. Do not seal the phase here: arm it for
+  // the render that follows, plan the new branch, and settle after render.
+  pi.on("session_tree", (_event, ctx) => {
+    try {
+      noteTheme(ctx);
+      noteSessionManager(ctx?.sessionManager);
+      prepareHistoryRebuild(pi, ctx?.sessionManager, "session-tree", isOwnTool);
+    } catch {
+      armHistoryPhase("session-tree");
+    }
+  });
 }

@@ -17,10 +17,10 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { MarkdownSlot } from "./line.js";
-import { extractThinkingText, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, isVisibleTextBlock, sessionContextEntries, stripAnsi, thinkingPreview } from "./logic.js";
+import { extractThinkingRuns, extractThinkingText, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, isVisibleTextBlock, sessionContextEntries, thinkingPreview } from "./logic.js";
 import { isDetachEnabled, isHiddenThinking } from "./settings.js";
-import { STANDALONE_THINKING_LABEL, findStreamingRow, hasVisibleProse, isThinkingRow, restoreThinkingLabel, setRowLiveHosted, setStandaloneThinking, walkerTui } from "./labels.js";
-import { isSpacerLike } from "./tree.js";
+import { clearPartialDetachedRow, findStreamingRow, hasVisibleProse, isCollapseManagedLabel, isThinkingRow, restoreThinkingLabel, setPartialDetachedRow, setRowLiveHosted, setStandaloneThinking, walkerTui } from "./labels.js";
+import { isHiddenThinkingRegion, isSpacerLike } from "./tree.js";
 import { bumpRun, registerRunClose, registerRunRemap, traceEntries, tracePokeOwner, traceRuns, isTurnCurrent, isRunOpen, joinRunId, plannedRunFor } from "./trace.js";
 
 /** Full thinking texts by trace run id for the replacement rows (a run can
@@ -31,6 +31,16 @@ import { bumpRun, registerRunClose, registerRunRemap, traceEntries, tracePokeOwn
  *  trees, entry-order fallback) keep the legacy top position. */
 export type ThinkingItem = {
   text: string;
+  /** Stable identity of this block (message + run index). Re-detach refreshes
+   *  the same item; two messages with identical thinking text stay two
+   *  separate previews. */
+  key?: string;
+  /** Message identity prefix, used to drop every block of a message when Pi
+   *  shows that row again. */
+  sourceKey?: string;
+  /** ToolCall ids of the owning message, for choosing a target run when a
+   *  re-plan splits a run. */
+  toolIds?: string[];
   before?: string;
   after?: string;
   /** Expanded in place: a click on this preview shows only this text. */
@@ -61,6 +71,16 @@ type LiveThinking = {
   token: object;
   runId: number;
   text: string;
+  /** Stable identity of this block (message + run index). Re-detach refreshes
+   *  the same item; two messages with identical thinking text stay two
+   *  separate previews. */
+  key?: string;
+  /** Message identity prefix, used to drop every block of a message when Pi
+   *  shows that row again. */
+  sourceKey?: string;
+  /** ToolCall ids of the owning message, for choosing a target run when a
+   *  re-plan splits a run. */
+  toolIds?: string[];
   before?: string;
   after?: string;
 };
@@ -80,43 +100,92 @@ export function liveThinkingRevision(runId: number): number {
 /** Run ids with a confirmed detach: the ONLY gate for the preview row. */
 const hiddenRuns = new Set<number>();
 
+let messageIds = new WeakMap<object, number>();
+let nextMessageId = 1;
 
-/** Does the row still carry a visible hidden-thinking child whose text
- *  matches this thinking? Used to invalidate a stashed preview when Pi has
- *  re-added the stock label (otherwise both lines render). */
-function hasHiddenThinkingKid(row: unknown, text: string): boolean {
+function messageToken(message: unknown): string | undefined {
+  try {
+    if (!message || typeof message !== "object") return undefined;
+    let id = messageIds.get(message);
+    if (id === undefined) {
+      id = nextMessageId++;
+      messageIds.set(message, id);
+    }
+    return `m${id}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function itemKey(message: unknown, runIndex: number): string | undefined {
+  const source = messageToken(message);
+  return source === undefined ? undefined : `${source}:${runIndex}`;
+}
+
+function toolIdsOfMessage(message: unknown): string[] {
+  const out: string[] = [];
+  try {
+    const content = (message as { content?: unknown })?.content;
+    if (!Array.isArray(content)) return out;
+    for (const block of content) {
+      const part = block as { type?: unknown; id?: unknown } | null | undefined;
+      if (part?.type === "toolCall" && typeof part.id === "string") out.push(part.id);
+    }
+  } catch {
+    // Structural miss: no ids.
+  }
+  return out;
+}
+
+/** Does the row still carry a visible hidden-thinking child? Used to
+ *  invalidate stashed previews when Pi re-added the stock label. */
+function hasHiddenThinkingKid(row: unknown): boolean {
   try {
     const container = (row as { contentContainer?: { children?: unknown[] } })?.contentContainer;
     if (!container || !Array.isArray(container.children)) return false;
-    const head = thinkingPreview(text, 40).slice(0, 20).trim();
-    if (!head) return false;
-    for (const node of container.children) {
-      // Only Pi's clickable hidden-thinking region qualifies; a prose
-      // Markdown block is not a MouseRegion and must not veto the preview.
-      const mouse = node as { onMouse?: unknown; child?: { text?: unknown } } | null | undefined;
-      if (!mouse || typeof mouse.onMouse !== "function") continue;
-      const inner = mouse.child;
-      if (inner && typeof inner.text === "string" && stripAnsi(inner.text).includes(head)) return true;
-    }
+    return container.children.some((node) => isHiddenThinkingRegion(node));
   } catch {
-    // Structural miss: behave as before.
+    return false;
   }
-  return false;
 }
 
-/** Drop one stashed preview and its gate when the mounted row shows the
- *  thinking itself again. */
-function dropStashedItem(runId: number, text: string): void {
+function removeStashedAt(runId: number, index: number): ThinkingItem | undefined {
   const items = runThinking.get(runId);
-  if (!items) return;
-  const at = items.findIndex((item) => item.text === text);
-  if (at < 0) return;
-  items.splice(at, 1);
+  if (!items || index < 0 || index >= items.length) return undefined;
+  const [item] = items.splice(index, 1);
+  if (item?.live) {
+    const hit = liveItemByToken.get(item.live);
+    // Only forget the token mapping when it still points at this item; a
+    // moved live item re-registers its token under the new run.
+    if (hit?.item === item) liveItemByToken.delete(item.live);
+  }
   if (items.length === 0) {
     runThinking.delete(runId);
     hiddenRuns.delete(runId);
   }
   bumpRun(runId);
+  tracePokeOwner(runId);
+  return item;
+}
+
+/** Drop stashed previews for one message (or matching text when no message
+ *  identity is available) and bump/poke the touched owner. */
+function dropStashedItem(runId: number, text: string, message?: unknown): void {
+  const items = runThinking.get(runId);
+  if (!items) return;
+  const source = messageToken(message);
+  for (let at = items.length - 1; at >= 0; at--) {
+    const item = items[at]!;
+    const match = source !== undefined
+      ? item.sourceKey === source || (item.key !== undefined && item.key.startsWith(`${source}:`))
+      : item.text === text;
+    if (match) removeStashedAt(runId, at);
+  }
+}
+
+/** Drop this message's previews from every run (used when a row fails open). */
+function dropStashedForMessage(message: unknown, text: string): void {
+  for (const runId of [...runThinking.keys()]) dropStashedItem(runId, text, message);
 }
 
 /** Skip reasons for the last pass (see detachDiag): pinpoints why rows
@@ -139,20 +208,13 @@ const newSkipReasons = (): SkipReasons => ({
 /** Thinking-toggle children (Pi wraps each hidden-thinking label in a
  *  MouseRegion) whose inner text carries our label: exactly the children
  *  a partial detach may remove. Structural match only — no Pi imports. */
-function hiddenLabelKids(row: unknown, label: string): unknown[] {
+function hiddenLabelKids(row: unknown, _label?: unknown): unknown[] {
   const kids: unknown[] = [];
   try {
     const container = (row as { contentContainer?: { children?: unknown[] } })?.contentContainer;
     if (!container || !Array.isArray(container.children)) return kids;
-    const head = label.slice(0, 30);
-    if (!head) return kids;
     for (const node of container.children) {
-      const mouse = node as { onMouse?: unknown; child?: { text?: unknown } } | null | undefined;
-      if (!mouse || typeof mouse.onMouse !== "function" || mouse.child == null) continue;
-      const inner = mouse.child as { text?: unknown };
-      if (typeof inner.text !== "string") continue;
-      if (!stripAnsi(inner.text).includes(head)) continue;
-      kids.push(node);
+      if (isHiddenThinkingRegion(node)) kids.push(node);
     }
   } catch {
     // Structural miss: no kids, caller skips.
@@ -171,6 +233,8 @@ export function detachDiag(): string {
 }
 
 export function resetDetachState(): void {
+  messageIds = new WeakMap<object, number>();
+  nextMessageId = 1;
   runThinking.clear();
   hiddenRuns.clear();
   liveThinkingByRow = new WeakMap<object, LiveThinking>();
@@ -213,68 +277,105 @@ export function noteSessionManager(sm: unknown): void {
 }
 
 /** Move stashed thinking state when trace reassigns run ids (history
- *  re-plan). Without this, a thinking detached between the history render
- *  and the deferred plan keeps its old run id: the row is already out of the
- *  tree, the new run reports no thinking, and the preview disappears.
- *  Merging into an existing run dedupes by text (a re-detach moves, never
- *  duplicates), and runs that no longer exist are pruned. */
+ *  re-plan). Each item follows the split target that actually owns its
+ *  anchor/tool; identical-key items refresh in place; dead runs and their
+ *  live tokens are pruned. Every touched owner is bumped and poked so a
+ *  stale header count/preview cannot survive the move. */
+function targetRunForItem(item: ThinkingItem, targets: number[]): number {
+  for (const id of [item.before, item.after]) {
+    if (id === undefined) continue;
+    const runId = traceEntries.get(id)?.runId;
+    if (runId !== undefined && targets.includes(runId)) return runId;
+  }
+  if (item.toolIds && item.toolIds.length > 0) {
+    for (const target of targets) {
+      const ids = traceRuns.get(target);
+      if (ids && ids.some((id) => item.toolIds!.includes(id))) return target;
+    }
+  }
+  return targets[0]!;
+}
+
 function remapRunState(oldToNew: Map<number, number[]>): void {
   try {
+    const tokenTarget = new Map<object, number>();
+    const touched = new Set<number>();
     for (const [oldId, targets] of oldToNew) {
-      if (targets.length === 0 || (targets.length === 1 && targets[0] === oldId)) continue;
+      if (targets.length === 1 && targets[0] === oldId) continue;
       const items = runThinking.get(oldId);
-      if (!items || items.length === 0) {
-        runThinking.delete(oldId);
-        hiddenRuns.delete(oldId);
-        continue;
-      }
-      // A re-plan can split one old run across several groups. There is no
-      // honest way to choose a target for a stashed block, so drop the
-      // preview rather than show it under the wrong header. Pi re-adds a
-      // detached row on the next rebuild, and the following pass re-homes it.
-      if (targets.length > 1) {
+      const hadHidden = hiddenRuns.delete(oldId);
+      runThinking.delete(oldId);
+      if (!items || items.length === 0) continue;
+      if (targets.length === 0) {
         for (const item of items) {
           if (item.live) liveItemByToken.delete(item.live);
         }
-        runThinking.delete(oldId);
-        hiddenRuns.delete(oldId);
         continue;
       }
-      const newId = targets[0]!;
-      runThinking.delete(oldId);
-      const target = runThinking.get(newId) ?? [];
+      const groups = new Map<number, ThinkingItem[]>();
       for (const item of items) {
-        const existing = target.find((candidate) => candidate.text === item.text);
-        if (!existing) {
-          target.push(item);
-          if (item.live) liveItemByToken.set(item.live, { runId: newId, item });
-        } else if (item.open) existing.open = true;
+        const target = targetRunForItem(item, targets);
+        const bucket = groups.get(target) ?? [];
+        bucket.push(item);
+        groups.set(target, bucket);
+        if (item.live) tokenTarget.set(item.live, target);
       }
-      runThinking.set(newId, target);
-      if (hiddenRuns.delete(oldId)) hiddenRuns.add(newId);
+      for (const [target, moved] of groups) {
+        const existing = runThinking.get(target) ?? [];
+        for (const item of moved) {
+          const same = item.key !== undefined
+            ? existing.find((candidate) => candidate.key === item.key)
+            : undefined;
+          if (same) {
+            // Same block refreshed in place: keep its expansion state and
+            // any Markdown slot, refresh anchors/timing.
+            if (item.open) same.open = true;
+            if (item.before !== undefined) same.before = item.before;
+            if (item.after !== undefined) same.after = item.after;
+            if (item.text) same.text = item.text;
+            if (item.startedAt !== undefined) same.startedAt = item.startedAt;
+            if (item.endedAt !== undefined) same.endedAt = item.endedAt;
+            if (item.live && !same.live) {
+              same.live = item.live;
+              liveItemByToken.set(item.live, { runId: target, item: same });
+            }
+          } else {
+            existing.push(item);
+            if (item.live) liveItemByToken.set(item.live, { runId: target, item });
+          }
+        }
+        runThinking.set(target, existing);
+        if (hadHidden || hiddenRuns.has(target)) hiddenRuns.add(target);
+        touched.add(target);
+      }
     }
-    // Live hosts point at a run id too: follow the same remap or the next
-    // delta would move the provisional item back to a dead run. A split is
-    // rare; the first target is deterministic and the next delta re-homes
-    // the row through its own message.
     for (const row of liveThinkingRows) {
       const info = liveThinkingByRow.get(row);
       if (!info) continue;
       const targets = oldToNew.get(info.runId);
       if (!targets || targets.length === 0) continue;
-      info.runId = targets[0]!;
+      info.runId = tokenTarget.get(info.token) ?? targets[0]!;
     }
     const movedRevisions = new Map<number, number>();
     for (const [oldId, targets] of oldToNew) {
       const revision = liveThinkingRevisions.get(oldId);
       if (revision === undefined) continue;
       liveThinkingRevisions.delete(oldId);
-      const target = targets[0];
-      if (target === undefined) continue;
-      movedRevisions.set(target, (movedRevisions.get(target) ?? 0) + revision);
+      for (const target of targets) {
+        if (target === oldId) {
+          liveThinkingRevisions.set(oldId, revision);
+          continue;
+        }
+        movedRevisions.set(target, (movedRevisions.get(target) ?? 0) + revision);
+      }
     }
     for (const [runId, revision] of movedRevisions) {
       liveThinkingRevisions.set(runId, (liveThinkingRevisions.get(runId) ?? 0) + revision);
+      touched.add(runId);
+    }
+    for (const runId of [...touched]) {
+      if (!traceRuns.has(runId)) continue;
+      bumpRun(runId);
       tracePokeOwner(runId);
     }
     // Runs the re-plan dropped entirely must not keep preview gates alive.
@@ -285,6 +386,7 @@ function remapRunState(oldToNew: Map<number, number[]>): void {
       }
       runThinking.delete(runId);
       hiddenRuns.delete(runId);
+      tracePokeOwner(runId);
     }
   } catch {
     // Cosmetic only: a missed remap degrades to the stock row, never a throw.
@@ -503,7 +605,10 @@ function thinkingTiming(message: unknown): { startedAt?: number; endedAt?: numbe
   const duration = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs)
     ? Math.max(0, msg.durationMs)
     : undefined;
-  return { startedAt, endedAt: duration === undefined ? Date.now() : startedAt + duration };
+  // No duration recorded (legacy/restored transcript): leave the end
+  // unset. Stamping Date.now() made a 45-minute-old message show its age
+  // as thinking duration; standaloneInfo already refuses to do that.
+  return duration === undefined ? { startedAt } : { startedAt, endedAt: startedAt + duration };
 }
 
 /** A persisted visible block after the newest tool. Live messages are not
@@ -1019,6 +1124,7 @@ export function detachPass(
           (message.stopReason != null && message.stopReason !== "pending");
         if (settled || ownProseAfterThinking(message) || hasVisibleText((message as { content?: unknown } | undefined)?.content)) {
           removeLiveThinking(row);
+          clearPartialDetachedRow(row);
           restoreThinkingLabel(row, pi);
         }
       }
@@ -1100,6 +1206,7 @@ export function detachPass(
         const concluded = text && message.stopReason != null;
         // A mixed row (prose + thinking) can stand alone too: this only
         // rewrites the thinking label, the prose stays exactly as it is.
+        clearPartialDetachedRow(row);
         if (concluded &&
             (isSafeToDetach(message, true, overrides) || isPartialSafeToDetach(message, true, overrides))) {
           setStandaloneThinking(message, true);
@@ -1160,8 +1267,9 @@ export function detachPass(
         // A rebuild can re-add the row after its preview was stashed. The
         // row is the display now; keeping the stashed item would print the
         // thinking twice and inflate the header count.
+        clearPartialDetachedRow(row);
         const stashedText = extractThinkingText(message);
-        if (stashedText) dropStashedItem(runId, stashedText);
+        if (stashedText) dropStashedForMessage(message, stashedText);
         setStandaloneThinking(message, true);
         skip("ownprose");
         continue;
@@ -1182,14 +1290,10 @@ export function detachPass(
         // middle ellipsis was wrong: a short thinking has none, and every
         // such row was vetoed as unsafe (the visible stray label).
         const label = (row as { hiddenThinkingLabel?: unknown }).hiddenThinkingLabel;
-        const stem = thinkingPreview(text, 240).slice(0, 20).trim();
-        // A streaming standalone block (`⠋1 thinking`) is our own label too,
-        // but it carries no stem. It names exactly the hidden-label child we
-        // are allowed to remove, so a mixed row can still be detached when
-        // the thinking finished before this pass or was marked standalone.
-        const managed = typeof label === "string" && label.length > 0 &&
-          (STANDALONE_THINKING_LABEL.test(stripAnsi(label)) ||
-            (!!stem && stripAnsi(label).includes(stem)));
+        // Our managed-row map is the identity proof; label matching is the
+        // fallback for synthetic rows. Narrow widths middle-truncate the
+        // preview so a fixed 20-char stem check rejected our own label.
+        const managed = isCollapseManagedLabel(row, message, text, pi);
         if (!isPartialSafeToDetach(message, true, overrides) || !managed) {
           skip("unsafe");
           continue;
@@ -1199,8 +1303,9 @@ export function detachPass(
           // thinking. Detaching would print the thinking above prose that
           // actually preceded it; keep the row's own label below that prose.
           if (liveThinkingByRow.has(row)) forgetLiveRow(row);
+          clearPartialDetachedRow(row);
           const stashedText = extractThinkingText(message);
-          if (stashedText) dropStashedItem(runId, stashedText);
+          if (stashedText) dropStashedForMessage(message, stashedText);
           setStandaloneThinking(message, true);
           skip("prosebefore");
           continue;
@@ -1210,12 +1315,19 @@ export function detachPass(
           // Already stashed for this run: the row's thinking kid is gone and
           // only the prose remains. A rebuild re-adds the kid, so re-detach
           // still runs when there is something to remove — but an empty row
-          // must not be re-reported as a failure on every poll.
-          const stashed = (runThinking.get(runId) ?? []).some((item) => item.text === text);
+          // must not be re-reported as a failure on every poll. Match by
+          // message identity, not text: two messages may think the same
+          // words and each owns a preview.
+          const source = messageToken(message);
+          const stashed = (runThinking.get(runId) ?? []).some((item) =>
+            source !== undefined
+              ? item.sourceKey === source || (item.key !== undefined && item.key.startsWith(`${source}:`))
+              : item.text === text);
           if (stashed) {
             // Pi re-added the stock label child: the row now shows the
             // thinking itself. Keeping the preview would print it twice.
-            if (hasHiddenThinkingKid(row, text)) dropStashedItem(runId, text);
+            if (hasHiddenThinkingKid(row)) dropStashedForMessage(message, text);
+            else setPartialDetachedRow(row, message);
             continue;
           }
           skip("parent");
@@ -1229,6 +1341,7 @@ export function detachPass(
             continue;
           }
           parent.removeChild(row);
+          clearPartialDetachedRow(row);
         } catch {
           skip("remove");
           continue;
@@ -1261,43 +1374,74 @@ export function detachPass(
           const cont = (row as { contentContainer?: { children?: Array<unknown>; removeChild?: (c: unknown) => void } })?.contentContainer;
           if (cont && Array.isArray(cont.children)) {
             const leftover = cont.children.filter((k) => !isSpacerLike(k));
-            if (leftover.length === 0 && parent && typeof parent.removeChild === "function") parent.removeChild(row);
+            if (leftover.length === 0 && parent && typeof parent.removeChild === "function") {
+              parent.removeChild(row);
+              clearPartialDetachedRow(row);
+            } else {
+              setPartialDetachedRow(row, message);
+            }
+          } else {
+            setPartialDetachedRow(row, message);
           }
-        } catch { /* cosmetic */ }
+        } catch {
+          setPartialDetachedRow(row, message);
+        }
       }
       // The completed item owns the row now. Keeping the provisional live
       // token would leave the row in liveThinkingRows forever (and a later
       // delta could duplicate the preview).
       if (liveThinkingByRow.has(row)) forgetLiveRow(row);
       setStandaloneThinking(message, false);
-      const texts = runThinking.get(runId) ?? [];
-      // Latest placement wins: Pi rebuilds re-add removed rows, so a second
-      // detach of the same text moves it instead of duplicating it across
-      // runs (which reads as one thinking per group and inflates counts).
-      // A re-detach in the same run refreshes the anchor instead.
-      for (const [other, otherTexts] of runThinking) {
-        if (other === runId) continue;
-        const at = otherTexts.findIndex((item) => item.text === text);
-        if (at >= 0) {
-          otherTexts.splice(at, 1);
-          if (otherTexts.length === 0) {
-            runThinking.delete(other);
-            hiddenRuns.delete(other);
-          }
-          bumpRun(other);
-        }
+      const runs = extractThinkingRuns(message);
+      if (runs.length === 0) {
+        skip("empty");
+        continue;
       }
       const anchor = anchorFor(index, i, prev, runId);
       const timing = thinkingTiming(message);
-      const same = texts.findIndex((item) => item.text === text);
-      if (same >= 0) {
-        // Keep the user's in-place expansion: a Pi rebuild re-runs this path
-        // for the same block, and silently closing the preview reads as a
-        // lost click. `live` is dropped: the completed detach owns the item.
-        const wasOpen = texts[same]!.open === true;
-        texts[same] = { text, ...anchor, ...timing, ...(wasOpen ? { open: true } : {}) };
-      } else {
-        texts.push({ text, ...anchor, ...timing });
+      const sourceKey = messageToken(message);
+      const toolIds = toolIdsOfMessage(message);
+      const texts = runThinking.get(runId) ?? [];
+      for (let blockIndex = 0; blockIndex < runs.length; blockIndex++) {
+        const blockText = runs[blockIndex]!;
+        const key = itemKey(message, blockIndex);
+        // Latest placement wins: Pi rebuilds re-add removed rows, so a
+        // second detach of the same block moves it instead of duplicating it
+        // across runs. Different messages with identical text are distinct
+        // blocks and each keeps its own preview.
+        if (key !== undefined) {
+          for (const [other, otherTexts] of [...runThinking]) {
+            if (other === runId) continue;
+            const at = otherTexts.findIndex((item) => item.key === key);
+            if (at >= 0) removeStashedAt(other, at);
+          }
+        }
+        const same = texts.findIndex((item) =>
+          key !== undefined ? item.key === key : item.text === blockText && item.key === undefined);
+        if (same >= 0) {
+          // Keep the user's in-place expansion: a Pi rebuild re-runs this
+          // path for the same block, and silently closing the preview reads
+          // as a lost click. `live` is dropped: the completed detach owns it.
+          const wasOpen = texts[same]!.open === true;
+          texts[same] = {
+            text: blockText,
+            ...(key !== undefined ? { key } : {}),
+            ...(sourceKey !== undefined ? { sourceKey } : {}),
+            ...(toolIds.length > 0 ? { toolIds } : {}),
+            ...anchor,
+            ...timing,
+            ...(wasOpen ? { open: true } : {}),
+          };
+        } else {
+          texts.push({
+            text: blockText,
+            ...(key !== undefined ? { key } : {}),
+            ...(sourceKey !== undefined ? { sourceKey } : {}),
+            ...(toolIds.length > 0 ? { toolIds } : {}),
+            ...anchor,
+            ...timing,
+          });
+        }
       }
       runThinking.set(runId, texts);
       hiddenRuns.add(runId);

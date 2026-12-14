@@ -21,3 +21,19 @@ export function classNameOf(node: unknown): string | undefined {
 export function isSpacerLike(node: unknown): boolean {
   return classNameOf(node) === "Spacer";
 }
+
+/** Pi's hidden-thinking child: a MouseRegion wrapping a Text label. Visible
+ *  thinking wraps a Markdown child instead, so excluding Markdown keeps this
+ *  structural test safe for expanded overrides. */
+export function isHiddenThinkingRegion(node: unknown): boolean {
+  try {
+    if (!node || typeof node !== "object") return false;
+    const mouse = node as { onMouse?: unknown; child?: { text?: unknown; setText?: unknown } };
+    const child = mouse.child;
+    if (!child || typeof child.text !== "string") return false;
+    if (classNameOf(child) === "Markdown") return false;
+    return typeof mouse.onMouse === "function" || typeof child.setText === "function";
+  } catch {
+    return false;
+  }
+}

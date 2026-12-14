@@ -29,9 +29,8 @@
  * throughout: anything unrecognized keeps stock rendering.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isThinkingRow, reconcileStreamingLabel, refreshThinkingRows, walkerTui } from "./labels.js";
+import { healPartialDetachedRow, isStandaloneBlockRow, isThinkingRow, reconcileStreamingLabel, refreshThinkingRows, walkerTui } from "./labels.js";
 import { classNameOf, isSpacerLike } from "./tree.js";
-import { hasVisibleText } from "./logic.js";
 import { isHiddenThinking } from "./settings.js";
 import { traceEntries, traceOwnerId } from "./trace.js";
 
@@ -77,6 +76,8 @@ const installedRowSyncs = new WeakMap<object, InstalledRowSync>();
 /** A pass scheduled but not yet run (at most one pending: repeat captures
  *  during a render storm collapse into a single immediate pass). */
 let scheduledPass: { pi: ExtensionAPI } | undefined;
+let scheduledHandle: unknown;
+let wrapGeneration = 0;
 
 /** Cumulative work since activation. Per-pass counts alone read as "the
  *  wrap is broken" once everything is already healed and a pass reports
@@ -88,10 +89,26 @@ const wrapTotals = { wrapped: 0, spacers: 0, synced: 0 };
  *  Installed shadows live on their components (WeakMaps) and die with
  *  them; totals are the shared state that must reset. */
 export function resetWrapState(): void {
+  cancelScheduledWrappingPass();
   wrapTotals.wrapped = 0;
   wrapTotals.spacers = 0;
   wrapTotals.synced = 0;
   wrapOutcome = "idle (no pass yet)";
+}
+
+/** Cancel a pending post-capture pass (shutdown / session switch). The
+ *  callback also checks a generation token, so an immediate that already
+ *  queued cannot call into a dead activation's pi. */
+export function cancelScheduledWrappingPass(): void {
+  wrapGeneration++;
+  try {
+    if (scheduledHandle !== undefined && typeof clearImmediate === "function") {
+      clearImmediate(scheduledHandle as any);
+    }
+  } catch {
+    // No immediate host: the token check still drops the stale callback.
+  }
+  scheduledHandle = undefined;
   scheduledPass = undefined;
 }
 
@@ -115,8 +132,13 @@ export function syncRowUpdates(
       const result = orig(message, streaming);
       try {
         if (isHiddenThinking(pi)) {
-          dropLeadingSpacers(row, prevOf());
-          squeezeLeadingSpacers(row);
+          // A partially detached mixed row must not resurrect Pi's hidden
+          // thinking label after its content rebuild.
+          healPartialDetachedRow(row);
+          if (!isStandaloneBlockRow(row, pi)) {
+            dropLeadingSpacers(row, prevOf());
+            squeezeLeadingSpacers(row);
+          }
         }
       } catch {
         // Pi's rebuild stands; the next pass heals.
@@ -174,8 +196,14 @@ export function scheduleWrappingPass(pi: ExtensionAPI): void {
       wrappingPass(pi);
       return;
     }
+    const token = wrapGeneration;
     scheduledPass = { pi };
-    setImmediate(() => {
+    scheduledHandle = setImmediate(() => {
+      scheduledHandle = undefined;
+      if (token !== wrapGeneration) {
+        scheduledPass = undefined;
+        return;
+      }
       const pending = scheduledPass;
       scheduledPass = undefined;
       if (!pending) return;
@@ -242,15 +270,10 @@ function gluesToPrev(prev: unknown): boolean {
     // Tool-to-tool run boundaries stay glued (r31 behavior).
     if (isToolComponent(prev)) return true;
     if (!isThinkingRow(prev)) return false;
-    // A streaming row can still grow prose; gluing now would drop the blank
-    // before the header and nothing restores it after the thinking detaches.
-    if ((prev as { isStreaming?: unknown }).isStreaming === true) return false;
-    // A row that also carries prose is NOT a label row: gluing its tool block
-    // under it would drop the blank line the transcript expects between the
-    // prose and the header (visible while the row is still streaming, and
-    // permanent after the thinking is detached).
-    const message = (prev as { lastMessage?: { content?: unknown } }).lastMessage;
-    if (hasVisibleText(message?.content)) return false;
+    // Judge the rendered children, not the whole message: a [text, thinking]
+    // row ends in its label and must glue, while [thinking, text] ends in
+    // Markdown and keeps its blank. The verdict self-heals on every render,
+    // so a streaming row that later grows prose restores the blank.
     const kids = rowKids(prev);
     for (let i = kids.length - 1; i >= 0; i--) {
       if (isSpacerLike(kids[i])) continue;
@@ -462,19 +485,32 @@ export function unwrapToolComponent(node: unknown): boolean {
     if ((node as Record<symbol, unknown>)[WRAPPED] !== true) return false;
     const installed = installedWraps.get(node);
     if (!installed) return false;
-    if (installed.shadowRender === (node as { render?: unknown }).render) {
+    const hasRender = installed.shadowRender === (node as { render?: unknown }).render;
+    const hasHandle = installed.shadowHandleMouse === (node as { handleMouse?: unknown }).handleMouse;
+    let restoredRender = false;
+    if (hasRender) {
       try {
         (node as { render: unknown }).render = installed.origRender;
+        restoredRender = true;
       } catch {
         return false;
       }
     }
-    if (installed.shadowHandleMouse === (node as { handleMouse?: unknown }).handleMouse) {
+    if (hasHandle) {
       try {
         (node as { handleMouse: unknown }).handleMouse = installed.origHandleMouse;
       } catch {
-        // render already restored; a stale click shadow is cosmetically
-        // inert (it only re-bases y on a then-stock layout).
+        // Keep both shadows and the marker if the pair cannot be restored:
+        // a render-only restore would leave a click shadow that re-bases y
+        // on a stock layout (off-by-one hits).
+        if (restoredRender) {
+          try {
+            (node as { render: unknown }).render = installed.shadowRender;
+          } catch {
+            // Best effort; the marker still records the stale click shadow.
+          }
+        }
+        return false;
       }
     }
     installedWraps.delete(node);
@@ -537,9 +573,18 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
       wrapOutcome = "idle (thinking visible)";
       return counts;
     }
-    const root = { children };
+    const root = {
+      get children(): unknown[] {
+        try {
+          const live = (tui as { children?: unknown }).children;
+          return Array.isArray(live) ? live : children;
+        } catch {
+          return children;
+        }
+      },
+    };
     const stack: { node: unknown; parent: { children: unknown[] } }[] = children.map(
-      (node) => ({ node, parent: root as { children: unknown[] } }),
+      (node) => ({ node, parent: root }),
     );
     while (stack.length > 0) {
       const frame = stack.pop();
@@ -547,8 +592,26 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
       const { node, parent } = frame;
       if (!node || typeof node !== "object") continue;
       if ((node as Record<symbol, unknown>)[WRAPPED] === true) {
-        counts.already++;
-        continue;
+        const installed = installedWraps.get(node as object);
+        const renderIntact = !!installed && (node as { render?: unknown }).render === installed.shadowRender;
+        const handleIntact = !!installed && (node as { handleMouse?: unknown }).handleMouse === installed.shadowHandleMouse;
+        if (renderIntact && handleIntact) {
+          counts.already++;
+          continue;
+        }
+        // A host replaced one shadow: restore our side to its original and
+        // wrap the host's new method cleanly instead of trusting the mark.
+        try {
+          if (installed) {
+            if (renderIntact) (node as { render: unknown }).render = installed.origRender;
+            if (handleIntact) (node as { handleMouse: unknown }).handleMouse = installed.origHandleMouse;
+          }
+          delete (node as Record<symbol, unknown>)[WRAPPED];
+          installedWraps.delete(node as object);
+        } catch {
+          counts.skipped++;
+          continue;
+        }
       }
       if (isWrappable(node, pi)) {
         // Resolve the previous sibling at render time: siblings above can be
@@ -577,8 +640,10 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
           return at > 0 ? live[at - 1] : undefined;
         };
         try {
-          counts.spacers += dropLeadingSpacers(node, getPrev());
-          counts.spacers += squeezeLeadingSpacers(node);
+          if (!isStandaloneBlockRow(node, pi)) {
+            counts.spacers += dropLeadingSpacers(node, getPrev());
+            counts.spacers += squeezeLeadingSpacers(node);
+          }
         } catch {
           // Surgery skipped; the blank stays stock.
         }
@@ -594,9 +659,18 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
       counts.skipped++;
       const kids = (node as { children?: unknown }).children;
       if (Array.isArray(kids)) {
-        const holder = { children: kids };
+        const holder = {
+          get children(): unknown[] {
+            try {
+              const live = (node as { children?: unknown }).children;
+              return Array.isArray(live) ? live : kids;
+            } catch {
+              return kids;
+            }
+          },
+        };
         for (let i = kids.length - 1; i >= 0; i--) {
-          stack.push({ node: kids[i], parent: holder as { children: unknown[] } });
+          stack.push({ node: kids[i], parent: holder });
         }
       }
     }
