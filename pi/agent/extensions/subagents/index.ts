@@ -949,11 +949,28 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		const own = ownId ? readRecords(agentDir).find((candidate) => candidate.runId === runtime.runId) : undefined;
 		const spareLiveTree = (event as { reason?: string } | undefined)?.reason !== "reload" && !!own && isTerminalStatus(own.status);
 		const records = descendantsOf(getCachedRecords(agentDir), runtime.runId);
+		const byId = new Map(records.map((record) => [record.runId, record]));
+		// Ancestors of non-terminal runs are still needed as their pipes/monitor
+		// hosts, even when those ancestors already settled (terminal).
+		const neededAncestors = new Set<string>();
+		if (spareLiveTree) {
+			for (const record of records) {
+				if (isTerminalStatus(record.status)) continue;
+				let ancestorId = record.parentRunId;
+				while (ancestorId && ancestorId !== runtime.runId && !neededAncestors.has(ancestorId)) {
+					neededAncestors.add(ancestorId);
+					ancestorId = byId.get(ancestorId)?.parentRunId;
+				}
+			}
+		}
+		const spared = (record: AgentRecord) =>
+			spareLiveTree && (!isTerminalStatus(record.status) || neededAncestors.has(record.runId));
 		for (const record of records.slice().reverse()) {
+			if (spared(record)) continue;
 			try {
 				if (isTerminalStatus(record.status)) {
 					if (record.pid && isProcessAlive(record.pid)) killPidTree(record.pid, record.pidStartTime);
-				} else if (!spareLiveTree) {
+				} else {
 					await cancelSubagent(agentDir, record);
 				}
 			} catch {
@@ -962,7 +979,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		}
 		// Spared runs keep their processes: their monitors die with this process
 		// anyway, but the detached session must survive to self-report.
-		await terminateOwnedSubagents(records.filter((record) => !spareLiveTree || isTerminalStatus(record.status)).map((record) => record.runId));
+		await terminateOwnedSubagents(records.filter((record) => !spared(record)).map((record) => record.runId));
 		// An unowned process (resumed by a dying sibling) has no monitor to clear
 		// its pid on exit; clear it here if this process still owns the record.
 		try {

@@ -111,18 +111,6 @@ const startingChildren = new Map<string, StartingChild>();
 const ownedChildren = new Map<string, OwnedChild>();
 const childRuns = new Map<string, Promise<void>>();
 const runAbortControllers = new Map<string, AbortController>();
-/** Removable spawner-turn listeners: released when the run commits (slot held).
- * After release only the session end or an explicit cancel ends the run. */
-const runTethers = new Map<string, () => void>();
-
-/** Release the spawner-turn tether: the run is committed, its lifetime
- * belongs to the session now. Idempotent. */
-export function releaseRunTether(runId: string): void {
-	const release = runTethers.get(runId);
-	if (!release) return;
-	runTethers.delete(runId);
-	release();
-}
 
 export interface MeshSender {
 	runId: string;
@@ -742,52 +730,7 @@ export async function startSubagent(input: SpawnAgentInput, context: SpawnContex
 	Object.assign(record, saveRecord(context.agentDir, record));
 	context.onRecord?.(record);
 
-	startingChildren.set(record.runId, { messages: [] });
-	const runAbort = new AbortController();
-	runAbortControllers.set(record.runId, runAbort);
-	if (context.signal) {
-		const abortRun = () => runAbort.abort();
-		if (context.signal.aborted) runAbort.abort();
-		else {
-			context.signal.addEventListener("abort", abortRun, { once: true });
-			runTethers.set(record.runId, () => context.signal?.removeEventListener("abort", abortRun));
-		}
-	}
-	const run = runSubagentProcess(input, context, record, runAbort.signal)
-		.catch((error) => {
-			// Session teardown owns every record from here: the shutdown
-			// cancel loop marks them, so a gate rejection writes nothing.
-			if (context.sessionSignal?.aborted) return;
-			if (isRecordCancelled(context.agentDir, record.runId)) {
-				const onDisk = readRecords(context.agentDir).find((candidate) => candidate.runId === record.runId);
-				if (onDisk) Object.assign(record, onDisk);
-				// A run cancelled mid-startup never registers a live channel, so no
-				// later message can resume it — don't leak its process.
-				void ownedChildren.get(record.runId)?.terminate();
-				return;
-			}
-			if (isTerminalStatus(record.status)) return;
-			record.status = "failed";
-			record.activity = "failed";
-			record.error = error instanceof Error ? error.message : String(error);
-			record.finishedAt = record.finishedAt ?? new Date().toISOString();
-			record.updatedAt = record.finishedAt;
-			Object.assign(record, saveRecord(context.agentDir, record));
-			context.onRecord?.(record);
-			fireSettled(context, record);
-		})
-		.finally(() => {
-			if (runAbortControllers.get(record.runId) === runAbort) runAbortControllers.delete(record.runId);
-			releaseRunTether(record.runId);
-			startingChildren.delete(record.runId);
-		});
-	childRuns.set(record.runId, run);
-	void run.finally(() => {
-		if (childRuns.get(record.runId) === run) childRuns.delete(record.runId);
-	});
-	// Acknowledged: the record is published, so the spawner turn no longer
-	// owns this run even while it still waits for a slot or launches.
-	releaseRunTether(record.runId);
+	launchSubagentRun(record, input, context, false);
 	return record;
 }
 
@@ -847,18 +790,18 @@ export async function resumeSubagent(
 	Object.assign(latest, reset);
 	context.onRecord?.(record);
 
+	launchSubagentRun(record, { task: message }, context, true);
+	return record;
+}
+
+/** Start the background run loop for a spawned or resumed record. The run's
+ * lifetime belongs to the session and explicit cancellation; the spawner
+ * turn's signal only guards the validation before this point. */
+function launchSubagentRun(record: AgentRecord, input: SpawnAgentInput, context: SpawnContext, isResume: boolean): void {
 	startingChildren.set(record.runId, { messages: [] });
 	const runAbort = new AbortController();
 	runAbortControllers.set(record.runId, runAbort);
-	if (context.signal) {
-		const abortRun = () => runAbort.abort();
-		if (context.signal.aborted) runAbort.abort();
-		else {
-			context.signal.addEventListener("abort", abortRun, { once: true });
-			runTethers.set(record.runId, () => context.signal?.removeEventListener("abort", abortRun));
-		}
-	}
-	const run = runSubagentProcess({ task: message }, context, record, runAbort.signal, true)
+	const run = runSubagentProcess(input, context, record, runAbort.signal, isResume)
 		.catch((error) => {
 			// Session teardown owns every record from here: the shutdown
 			// cancel loop marks them, so a gate rejection writes nothing.
@@ -866,6 +809,8 @@ export async function resumeSubagent(
 			if (isRecordCancelled(context.agentDir, record.runId)) {
 				const onDisk = readRecords(context.agentDir).find((candidate) => candidate.runId === record.runId);
 				if (onDisk) Object.assign(record, onDisk);
+				// A run cancelled mid-startup never registers a live channel, so no
+				// later message can resume it — don't leak its process.
 				void ownedChildren.get(record.runId)?.terminate();
 				return;
 			}
@@ -881,17 +826,12 @@ export async function resumeSubagent(
 		})
 		.finally(() => {
 			if (runAbortControllers.get(record.runId) === runAbort) runAbortControllers.delete(record.runId);
-			releaseRunTether(record.runId);
 			startingChildren.delete(record.runId);
 		});
 	childRuns.set(record.runId, run);
 	void run.finally(() => {
 		if (childRuns.get(record.runId) === run) childRuns.delete(record.runId);
 	});
-	// Acknowledged: the record is published, so the resumer turn no longer
-	// owns this run even while it still waits for a slot or launches.
-	releaseRunTether(record.runId);
-	return record;
 }
 
 async function runSubagentProcess(
@@ -943,11 +883,12 @@ async function runSubagentProcess(
 	};
 
 	try {
-		// The gate wait outlives the spawner turn: the spawn already
-		// returned, so only the session end may cancel the queue.
-		release = await gate.acquire(context.settings.maxConcurrency, context.sessionSignal ?? runSignal);
-		// Slot held: the run is committed. The spawner turn no longer owns it.
-		releaseRunTether(record.runId);
+		// The gate wait outlives the spawner turn, but explicit cancellation
+		// aborts runSignal too: both ends must remove the waiter promptly.
+		const gateSignal = context.sessionSignal
+			? AbortSignal.any([context.sessionSignal, runSignal])
+			: runSignal;
+		release = await gate.acquire(context.settings.maxConcurrency, gateSignal);
 		if (record.status === "cancelled" || diskCancelled()) return;
 
 		const systemPrompt = `You are subagent "${record.name}" at depth ${record.depth}/${record.maxDepth}. Complete delegated tasks and return concise, self-contained results.`;

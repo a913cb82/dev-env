@@ -2680,9 +2680,10 @@ function check(name, cond, extra) {
 
 	const heldForAbort = await spawn.gate.acquire(1);
 	const abortQueuedCtl = new AbortController();
+	const abortQueuedSession = new AbortController();
 	const abortQueued = await spawn.startSubagent(
 		{ task: "launches after abort", name: "abort-queued" },
-		{ ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 }, signal: abortQueuedCtl.signal },
+		{ ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 }, signal: abortQueuedCtl.signal, sessionSignal: abortQueuedSession.signal },
 	);
 	check("abort target starts queued", abortQueued.status === "queued", abortQueued.status);
 	abortQueuedCtl.abort();
@@ -2721,9 +2722,10 @@ function check(name, cond, extra) {
 	);
 
 	const heldForCancel = await spawn.gate.acquire(1);
+	const sessionCancel = new AbortController();
 	const cancelledQueued = await spawn.startSubagent(
 		{ task: "must not launch", name: "cancelled-queued" },
-		{ ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 } },
+		{ ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 }, sessionSignal: sessionCancel.signal },
 	);
 	await spawn.cancelSubagent(spawnAgentDir, cancelledQueued);
 	let queuedCancelDrained = false;
@@ -3090,6 +3092,51 @@ function check(name, cond, extra) {
 			check("teardown spares the live grandchild process", after?.status !== "cancelled" && after?.pid !== undefined && registry.isProcessAlive(after?.pid),
 				JSON.stringify({ status: after?.status, pid: after?.pid }));
 			await spawn.cancelSubagent(agentDir, after ?? liveRec);
+		}
+		// Teardown of a settled session also spares a terminal descendant process
+		// whose own live subtree still depends on its pipes (not just running records).
+		{
+			const agentDir = rlUse("teardown-lingering");
+			const session = "teardown-linger-own";
+			const lingeringProc = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				detached: true,
+				stdio: "ignore",
+			});
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			registry.saveRecord(agentDir, mk(session, "root", { rootRunId: "root", status: "completed" }));
+			registry.saveRecord(agentDir, mk("teardown-linger-child", session, {
+				rootRunId: "root", status: "completed", pid: lingeringProc.pid,
+			}));
+			registry.saveRecord(agentDir, mk("teardown-linger-grand", "teardown-linger-child", {
+				rootRunId: "root", depth: 2, status: "running",
+			}));
+			const prevRunId = process.env.PI_SUBAGENT_RUN_ID;
+			const realKill = process.kill;
+			const killedTargets = [];
+			process.kill = function (pid, signal) {
+				if (pid === lingeringProc.pid || pid === -lingeringProc.pid) killedTargets.push(String(signal));
+				return realKill.call(process, pid, signal);
+			};
+			process.env.PI_SUBAGENT_RUN_ID = session;
+			const ext = rlBoot();
+			try {
+				await ext.handlers.get("session_start")({}, rlStartCtx(session));
+				await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
+			} finally {
+				process.kill = realKill;
+				if (prevRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+				else process.env.PI_SUBAGENT_RUN_ID = prevRunId;
+			}
+			const child = registry.readRecords(agentDir).find((r) => r.runId === "teardown-linger-child");
+			check("teardown spares settled child process with a live descendant",
+				child?.status === "completed" && registry.isProcessAlive(child?.pid) && killedTargets.length === 0,
+				JSON.stringify({ status: child?.status, pid: child?.pid, killedTargets }));
+			try { process.kill(-lingeringProc.pid, "SIGKILL"); } catch { try { lingeringProc.kill("SIGKILL"); } catch {} }
+			await new Promise((resolve) => {
+				if (lingeringProc.exitCode !== null || lingeringProc.signalCode !== null) return resolve();
+				lingeringProc.once("close", resolve);
+				setTimeout(resolve, 500);
+			});
 		}
 		// An orphan (settled parent, live grandchild) is adopted and resumed.
 		{
