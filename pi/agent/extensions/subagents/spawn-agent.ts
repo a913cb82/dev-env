@@ -8,15 +8,18 @@ import { DEFAULT_SETTINGS, depth, validateRpcMaxLineChars, validateThinkingLevel
 import { deliverMeshMessage, meshSocketDir, sendMeshMessage } from "./mesh.ts";
 import { applyChildEvent, type ParsedChildState } from "./events.ts";
 import {
+	clearInterrupting,
 	clearRecordCancellation,
 	clearRecordClosedMarker,
 	clearRecordPid,
 	clearReloadInterrupted,
 	descendantsOf,
 	getCachedRecords,
+	isInterrupting,
 	isProcessAlive,
 	isRecordCancelled,
 	isTerminalStatus,
+	markInterrupting,
 	readRecords,
 	readReloadInterrupted,
 	saveRecord,
@@ -89,10 +92,10 @@ export const gate = new ConcurrencyGate();
 
 interface LiveChild {
 	abort(): void;
-	/** Abort the child's current turn via RPC (Esc-equivalent). Queued behind
-	 * in-flight sends. The process is still reaped on settle; resume happens
-	 * via a fresh process from the saved transcript. */
-	abortTurn(): Promise<void>;
+	/** Stop the child's current turn, then deliver the message as a new turn.
+	 * Marked before the abort so the monitor keeps the run live across the
+	 * aborted settle; serialized behind in-flight sends. */
+	interrupt(message: string, signal?: AbortSignal): Promise<void>;
 	sendMessage(message: string, signal?: AbortSignal, mode?: SubagentMessageMode): Promise<void>;
 }
 
@@ -166,25 +169,19 @@ export async function sendSubagentMessage(record: AgentRecord, message: string, 
 	// cancelled runs can be woken in place while their process is alive, or
 	// resumed from transcript when it is gone.
 	if (record.status === "failed") return false;
-	// Interrupt stops the tool call first, then delivers. Send first so the
-	// message waits in the queue, then abort: the abort drops the tool call
-	// and the queue drains into the new turn. Abort first would settle an
-	// idle session before the message arrives. Only the live channel may
-	// abort: elsewhere interrupt behaves as followUp.
+	// Interrupt stops the tool call first, then prompts the message as a new
+	// turn: real pi abort ends the whole run, so a steer queued before abort is
+	// discarded. Only the live channel may abort: elsewhere interrupt behaves
+	// as steering (mesh receivers abort their own turn and start the message).
 	if (mode === "interrupt") {
 		const live = liveChildren.get(record.runId);
 		if (live && ownedChildren.has(record.runId) && (record.status === "thinking" || record.status === "running_tool")) {
 			try {
-				await live.sendMessage(message, signal, "steer");
+				await live.interrupt(message, signal);
+				return "live";
 			} catch {
 				return "stopped";
 			}
-			try {
-				await live.abortTurn();
-			} catch {
-				// Abort failed; the queued steer still delivers after the tool call.
-			}
-			return "live";
 		}
 		if (live && ownedChildren.has(record.runId)) {
 			await live.sendMessage(message, signal, "steer");
@@ -1064,10 +1061,26 @@ async function runSubagentProcess(
 		const lifetime = new AbortController();
 		const liveChild: LiveChild = {
 			abort: () => lifetime.abort(),
-			abortTurn() {
-				const result = messageQueue.then(() => send({ type: "abort" }, { signal: lifetime.signal }));
+			interrupt(message: string, signal?: AbortSignal) {
+				const effectiveSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+				const result = messageQueue.then(async () => {
+					if (effectiveSignal.aborted) throw new Error("Subagent message was aborted");
+					if (closing) throw new Error("Subagent is no longer running");
+					markInterrupting(context.agentDir, record.runId);
+					try {
+						await send({ type: "abort" }, { signal: effectiveSignal });
+						if (effectiveSignal.aborted) throw new Error("Subagent message was aborted");
+						if (closing) throw new Error("Subagent is no longer running");
+						await send({ type: "prompt", message, streamingBehavior: "steer" }, { signal: effectiveSignal });
+					} catch (error) {
+						// A failed bridge must not leave the next natural abort looking
+						// like a pause; let the aborted settle cancel normally.
+						clearInterrupting(context.agentDir, record.runId);
+						throw error;
+					}
+				});
 				messageQueue = result.catch(() => {});
-				return result.then(() => {});
+				return result;
 			},
 			sendMessage(message: string, signal?: AbortSignal, mode: SubagentMessageMode = "steer") {
 				mode = normalizeMessageMode(mode);
@@ -1148,6 +1161,8 @@ async function runSubagentProcess(
 			enforceTurnLimit();
 			}
 			if (event.type === "agent_settled") {
+				const interrupting = isInterrupting(context.agentDir, record.runId);
+				clearInterrupting(context.agentDir, record.runId);
 				const onDisk = readRecords(context.agentDir).find((r) => r.runId === record.runId);
 				if (onDisk && isTerminalStatus(onDisk.status)) {
 					// The session finalized its own record at before_settle (the
@@ -1161,6 +1176,23 @@ async function runSubagentProcess(
 					context.onRecord?.(record);
 				} else if (record.status === "cancelled" || diskCancelled()) {
 					if (onDisk) Object.assign(record, onDisk);
+				} else if (state.stopReason === "aborted" && interrupting) {
+					// Supervision-line interrupt: the abort ends this run, and the
+					// target already holds the interrupt text to start as the next
+					// turn. Keep the record and process alive; the next agent_start
+					// updates status as that turn begins.
+					if (flushTimer) {
+						clearTimeout(flushTimer);
+						flushTimer = undefined;
+					}
+					record.status = "thinking";
+					record.activity = "thinking";
+					record.currentTool = undefined;
+					record.error = undefined;
+					record.finishedAt = undefined;
+					record.updatedAt = new Date().toISOString();
+					publish();
+					return;
 				} else if (
 					(context.settings.maxTurns ?? 0) > 0 &&
 					turnCount >= (context.settings.maxTurns ?? 0) + (context.settings.graceTurns ?? 5)
@@ -1237,6 +1269,7 @@ async function runSubagentProcess(
 		launchedChild.on("close", (code) => {
 			closing = true;
 			lifetime.abort();
+			clearInterrupting(context.agentDir, record.runId);
 			liveChildren.delete(record.runId);
 			consumeStdout(stdoutDecoder.end());
 			stderr = `${stderr}${stderrDecoder.end()}`.slice(-STDERR_LIMIT);

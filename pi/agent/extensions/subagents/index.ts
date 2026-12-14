@@ -12,6 +12,7 @@ import { currentDepth, loadSettings, THINKING_LEVEL_VALUES } from "./config.ts";
 import { computeFlush, restoreCostFloor, type AttributedUsage, type CostFloor } from "./cost.ts";
 import {
 	appendAgentMessage,
+	clearInterrupting,
 	clearMeshOffline,
 	clearRecordPid,
 	clearReloadInterrupted,
@@ -21,11 +22,13 @@ import {
 	forwardTargetForFailed,
 	getCachedRecords,
 	hideUncollectedRow,
+	isInterrupting,
 	isProcessAlive,
 	isTerminalStatus,
 	listFooterDismissed,
 	listReloadInterrupted,
 	markFooterDismissed,
+	markInterrupting,
 	markMeshOffline,
 	markRecordResultState,
 	markReloadInterrupted,
@@ -160,6 +163,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	let activeSignal: AbortSignal | undefined;
 	/** Abort this session's own turn. Armed per turn; mesh interrupts call it. */
 	let abortOwn: (() => void) | undefined;
+	/** Mesh interrupt texts waiting for this run's aborted settle to start the
+	 * next turn. One marker/abort covers the whole batch. */
+	const pendingMeshInterrupts: Array<{ from: string; text: string }> = [];
+	let ownInterruptPending = false;
 	let meshServer: MeshServer | undefined;
 	let meshWarned = false;
 	// Bind with retries: a resumed session can race its own dying predecessor
@@ -265,21 +272,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		if (runId === runtime?.rootRunId) return "root";
 		return getCachedRecords(getAgentDir()).find((record) => record.runId === runId)?.name ?? runId;
 	};
-	/** Parked inbound mesh texts, oldest first. A busy session cannot take
-	 * an injection (the host drops it), so arrivals park here and flush in
-	 * order. Flush hands them to the host without triggering. The host
-	 * applies steers after the tool call and follow-ups at settle. Bounded:
-	 * beyond the cap the oldest goes. */
-	const meshParked: Array<{ from: string; mode: SubagentMessageMode; text: string }> = [];
-	const MESH_PARK_CAP = 50;
-	/** Inject mesh text into this session with its own mode. triggerTurn wakes
-	 * an idle session. It kills a busy one, so parked flushes pass false and
-	 * the host applies the message at its boundary. */
-	const injectMeshNow = async (from: string, mode: SubagentMessageMode, text: string, triggerTurn = true) => {
+	/** Inject mesh text into this session with its own mode. triggerTurn lets
+	 * an idle session start a turn; while busy the host queues the message and
+	 * applies it at the current boundary (steer after the tool call, follow-up
+	 * at settle), so nothing waits for our own flush. */
+	const injectMeshNow = async (from: string, mode: SubagentMessageMode, text: string) => {
 		try {
 			await pi.sendMessage(
 				{ content: `[${senderName(from)}] ${text}` },
-				{ triggerTurn, deliverAs: mode },
+				{ triggerTurn: true, deliverAs: mode },
 			);
 		} catch {
 			// Session ending or host rejection: the message is dropped.
@@ -295,35 +296,49 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			// Audit never blocks delivery.
 		}
 		if (mode === "interrupt") {
-			// Ancestor interrupt: stop this turn first, then deliver. Queue
-			// first so the message survives even if the abort lands late:
-			// an idle target starts at once, a busy one drains after the
-			// abort. Interrupts never park; waiting would defeat them.
+			// Ancestor interrupt on a busy target: mark the run, abort its
+			// current turn, and hold the text. An aborted run settles without
+			// agent_before_settle and cannot continue from a queued steer, so
+			// the interrupt text starts a fresh turn from agent_settled. On an
+			// idle target it is a normal steer with triggerTurn.
 			const idle = !isIdle || isIdle();
-			await injectMeshNow(from, "steer", text, idle);
-			if (!idle) {
-				try {
-					abortOwn?.();
-				} catch {
-					// Session ending: the queued steer still applies at the boundary.
-				}
+			if (idle || typeof abortOwn !== "function") {
+				await injectMeshNow(from, "steer", text);
+				return;
 			}
-			return;
-		}
-		if (isIdle && !isIdle()) {
-			if (meshParked.length >= MESH_PARK_CAP) meshParked.shift();
-			meshParked.push({ from, mode, text });
+			if (ownInterruptPending) {
+				pendingMeshInterrupts.push({ from, text });
+				return;
+			}
+			try {
+				markInterrupting(getAgentDir(), runtime.runId);
+			} catch {
+				// Without the marker the parent would treat the abort as a
+				// cancellation; steer instead of killing the run.
+				await injectMeshNow(from, "steer", text);
+				return;
+			}
+			pendingMeshInterrupts.push({ from, text });
+			ownInterruptPending = true;
+			try {
+				abortOwn();
+			} catch {
+				pendingMeshInterrupts.pop();
+				ownInterruptPending = false;
+				try { clearInterrupting(getAgentDir(), runtime.runId); } catch { /* best effort */ }
+				await injectMeshNow(from, "steer", text);
+			}
 			return;
 		}
 		await injectMeshNow(from, mode, text);
 	};
-	/** Flush parked inbound mesh texts in order. Modes pass through: the host
-	 * applies each message at its boundary. triggerTurn stays false: a
-	 * parked message arrives late, so it must never force a turn. */
-	const flushMeshParked = async () => {
-		while (meshParked.length > 0 && !shuttingDown && runtime && (!isIdle || isIdle())) {
-			const next = meshParked.shift()!;
-			await injectMeshNow(next.from, next.mode, next.text, false);
+	const deliverPendingInterrupts = async () => {
+		if (pendingMeshInterrupts.length === 0) return;
+		const pending = pendingMeshInterrupts.splice(0);
+		ownInterruptPending = false;
+		for (const item of pending) {
+			if (shuttingDown) break;
+			await injectMeshNow(item.from, "steer", item.text);
 		}
 	};
 	// Recently seen inbound mesh envelope ids. The sender retries after any
@@ -502,11 +517,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// handle, and a handle only matters while a turn runs (a fresh
 		// session has no turn to stop, so no handle is needed yet).
 		if (ctx && typeof ctx.abort === "function") abortOwn = () => ctx.abort();
-		void flushMeshParked();
 	});
 	pi.on("message_end", (event) => {
 		if (event.message.role === "assistant" && event.message.stopReason === "aborted") deliveryPaused = true;
-		void flushMeshParked();
 	});
 	// Mirror Pi's own terminal-progress window (turn_start→agent_end): while
 	// it drives, the status widget yields the OSC 9;4 indicator silently, and
@@ -524,7 +537,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		agentActive = false;
 		if (activeSignal?.aborted) deliveryPaused = true;
 		if (!deliveryPaused) scheduleDelivery(0);
-		void flushMeshParked();
+		void deliverPendingInterrupts();
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		restoreReceipts(ctx.sessionManager.getBranch());
@@ -574,11 +587,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		shuttingDown = false;
 		agentActive = false;
 		isIdle = () => ctx.isIdle?.() ?? !agentActive;
+		if (typeof ctx.abort === "function") abortOwn = () => ctx.abort();
 		deliveryPaused = false;
 		deliveredResults.clear();
 		notifiedResults.clear();
 		const runId = process.env.PI_SUBAGENT_RUN_ID || ctx.sessionManager.getSessionId();
 		const rootRunId = process.env.PI_SUBAGENT_ROOT_ID || runId;
+		try { clearInterrupting(getAgentDir(), runId); } catch { /* best effort */ }
 		restoreReceipts(ctx.sessionManager.getBranch?.() ?? [], runId);
 		restoreCostFloor(costFloor, ctx.sessionManager);
 		try {
@@ -788,10 +803,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		}
 	};
 	pi.on("agent_before_settle", (event) => {
-		// Last chance for parked inbound mesh texts: flush before the turn
-		// dies (they would otherwise wait for a settle that never injects).
-		// Runs for every session; best effort, failures stay parked.
-		void flushMeshParked();
 		void handleOwnSettle(event as SettleEventLike).catch(() => {});
 	});
 
@@ -955,6 +966,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// stragglers plus the await for still-running turns.
 		if (!runtime) return;
 		const agentDir = getAgentDir();
+		try { clearInterrupting(agentDir, runtime.runId); } catch { /* best effort */ }
 		// A reload tears down this runtime but the session continues: leave a
 		// resume marker on every still-running descendant so the fresh runtime
 		// restarts them instead of losing active work. Other shutdown reasons
@@ -1029,11 +1041,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		name: "spawn_agent",
 		label: "Spawn Agent",
 		description:
-			"Start a background subagent. It can spawn its own subagents. It returns immediately. When it finishes, you get a notice. Use check_subagents to read the result.",
+			"Start a background subagent. It can spawn its own subagents. It returns immediately. When it finishes, you get a completion notice that wakes you even after your turn settles; do not sleep, poll, or busy-wait for it. Use check_subagents to read the result.",
 		promptSnippet: "Delegate work to a background subagent",
 		promptGuidelines: [
-			"spawn_agent returns immediately. Keep working while the child runs.",
-			"Use check_subagents to read results. cancel_subagent stops a runaway.",
+			"spawn_agent returns immediately. Keep working while the child runs, then finish your turn when you have nothing else to do.",
+			"Waiting for subagents is event-driven: end your turn and a completion notice wakes you when a child settles. Do not sleep, poll, or busy-wait to wait on children.",
+			"Use check_subagents to read results after a notice. cancel_subagent stops a runaway.",
 		],
 		parameters: SpawnAgentSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -1075,7 +1088,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Spawned subagent "${record.name}" (run ${shortId(record.runId)}, depth ${record.depth}/${record.maxDepth}, model ${record.model}). It is ${record.status === "queued" ? "queued" : "running in the background"}. Continue your other work. Use check_subagents to read its result.`,
+						text: `Spawned subagent "${record.name}" (run ${shortId(record.runId)}, depth ${record.depth}/${record.maxDepth}, model ${record.model}). It is ${record.status === "queued" ? "queued" : "running in the background"}. Continue your other work, or end your turn when you have nothing else to do: a completion notice wakes you when it finishes. Do not sleep or poll. Use check_subagents to read its result.`,
 					},
 				],
 				details: { record },
@@ -1131,10 +1144,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		name: "check_subagents",
 		label: "Check Subagents",
 		description:
-			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. The footer lists uncollected results. They hide after 10 minutes.",
+			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. The footer lists uncollected results. They hide after 10 minutes. To wait for running children, end your turn: completion notices wake you. Never sleep or poll.",
 		promptSnippet: "Check subagent results",
 		promptGuidelines: [
-			"check_subagents never waits. Finish your turn to receive a completion notice when a child finishes.",
+			"check_subagents never waits. To wait for running children, finish your turn: a completion notice wakes you when a child settles. Never sleep or poll.",
 		],
 		parameters: CheckSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

@@ -259,6 +259,30 @@ export function clearMeshOffline(agentDir: string, runId: string): void {
 	rmSync(meshOfflinePath(agentDir, runId), { force: true });
 }
 
+function interruptingPath(agentDir: string, runId: string): string {
+	return join(registryDir(agentDir), `${safeRunId(runId)}.interrupting`);
+}
+
+/** Mark an owned run's current turn as aborted by a supervision-line
+ * interrupt. The aborted settle is then a pause (the target continues with the
+ * interrupt text), not a terminal cancellation. The run's own extension clears
+ * the marker in agent_start; a dead target leaves only an orphan marker that
+ * prune sweeps. */
+export function markInterrupting(agentDir: string, runId: string): void {
+	mkdirSync(registryDir(agentDir), { recursive: true, mode: 0o700 });
+	const target = interruptingPath(agentDir, runId);
+	if (existsSync(target)) return;
+	atomicWrite(target, "true\n");
+}
+
+export function isInterrupting(agentDir: string, runId: string): boolean {
+	return existsSync(interruptingPath(agentDir, runId));
+}
+
+export function clearInterrupting(agentDir: string, runId: string): void {
+	rmSync(interruptingPath(agentDir, runId), { force: true });
+}
+
 /** Display-only hide gate for uncollected terminal rows: hide once the row
  * has been terminal for hideAfterMinutes. Collected rows vanish through
  * the claim path; this covers the rest. Age comes from the record alone,
@@ -637,7 +661,8 @@ function isPrunableSidecar(name: string): boolean {
 		name.includes(".footerDismissed.") ||
 		name.endsWith(".pending.json") ||
 		name.endsWith(".messages.json") ||
-		name.endsWith(".mesh-offline")
+		name.endsWith(".mesh-offline") ||
+		name.endsWith(".interrupting")
 	);
 }
 

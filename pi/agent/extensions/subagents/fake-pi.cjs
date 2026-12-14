@@ -66,6 +66,26 @@ function startRun(message, kind) {
 	runActive = true;
 	line({ type: "agent_start" });
 	const finish = () => {
+		// Real pi abort behavior for first-turn tests: abort ends the whole run;
+		// queued prompts do not continue in that run.
+		if (mode === "abort-first" && currentRun === 1) {
+			runActive = false;
+			pendingFinish = null;
+			line({ type: "message_end",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "" }],
+					api: "fake",
+					provider: "fake",
+					model: "fake-model",
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "aborted",
+					timestamp: Date.now(),
+				} });
+			line({ type: "agent_end", messages: [] });
+			line({ type: "agent_settled" });
+			return;
+		}
 		if (mode === "oversized-line") {
 			process.stdout.write("x".repeat(Number(process.env.FAKE_LINE_LENGTH ?? 4096)));
 			return;
@@ -149,11 +169,14 @@ function startRun(message, kind) {
 	poll();
 }
 
-// Like real pi, abort ends the turn: the pending finish (if any) is dropped
-// and the turn settles with stopReason aborted, then queued work continues.
+// Like real pi, abort ends the whole run: the pending finish (if any) is
+// dropped, the turn settles with stopReason aborted, and agent_settled fires.
+// Real pi does not continue queued work after abort (the aborted signal kills
+// the next model call too), so the queue is cleared here as well.
 function abortTurn() {
 	if (!runActive) return;
 	runActive = false;
+	queue.length = 0;
 	if (pendingFinish) {
 		pendingFinish();
 		pendingFinish = null;
@@ -161,7 +184,7 @@ function abortTurn() {
 	line({ type: "message_end",
 		message: {
 			role: "assistant",
-			content: [{ type: "text", text: "(aborted)" }],
+			content: [{ type: "text", text: "" }],
 			api: "fake",
 			provider: "fake",
 			model: "fake-model",
@@ -170,7 +193,6 @@ function abortTurn() {
 			timestamp: Date.now(),
 		} });
 	line({ type: "agent_end", messages: [] });
-	if (queue.length > 0) { drainQueue(); return; }
 	line({ type: "agent_settled" });
 }
 

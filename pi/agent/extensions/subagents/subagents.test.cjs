@@ -493,12 +493,24 @@ function check(name, cond, extra) {
 		fs.writeFileSync(path.join(registry.registryDir(pruneDir), "ghost-run.legacy.footerDismissed.viewer-9"), "key-x\n");
 		registry.markMeshOffline(pruneDir, "recent", "EADDRINUSE", 1);
 		registry.markMeshOffline(pruneDir, "ghost-offline", "EADDRINUSE", 1);
+		check("interrupt marker API exists", typeof registry.markInterrupting === "function" && typeof registry.isInterrupting === "function" && typeof registry.clearInterrupting === "function");
+		if (typeof registry.markInterrupting === "function") {
+			registry.markInterrupting(pruneDir, "recent");
+			registry.markInterrupting(pruneDir, "ghost-interrupt");
+			check("interrupt marker reads back", registry.isInterrupting?.(pruneDir, "recent") === true);
+		}
 		registry.pruneRecords(pruneDir, { olderThanMs: 14 * 24 * 3600 * 1000, keepMinimum: 10, undeliveredAfterMs: 90 * 24 * 3600 * 1000, undeliveredKeep: 500, now: Date.now() });
 		const afterDismiss = runsFiles();
 		check("prune sweeps orphan dismissal sidecars", !afterDismiss.some((f) => f.startsWith("ghost-run")), afterDismiss.join(","));
 		check("prune keeps dismissal sidecars of live runs", afterDismiss.some((f) => f.startsWith("recent.") && f.includes(".footerDismissed.")), afterDismiss.join(","));
 		check("prune sweeps orphan mesh-offline markers", !afterDismiss.some((f) => f.startsWith("ghost-offline")), afterDismiss.join(","));
 		check("prune keeps mesh-offline markers of live runs", afterDismiss.includes("recent.mesh-offline"), afterDismiss.join(","));
+		check("prune sweeps orphan interrupt markers", !afterDismiss.some((f) => f.startsWith("ghost-interrupt")), afterDismiss.join(","));
+		check("prune keeps interrupt markers of live runs", afterDismiss.includes("recent.interrupting"), afterDismiss.join(","));
+		if (typeof registry.clearInterrupting === "function") {
+			registry.clearInterrupting(pruneDir, "recent");
+			check("interrupt marker clears", registry.isInterrupting?.(pruneDir, "recent") === false);
+		}
 		check("prune with empty options keeps everything young", registry.pruneRecords(pruneDir, { olderThanMs: 14 * 24 * 3600 * 1000, keepMinimum: 10, undeliveredAfterMs: 90 * 24 * 3600 * 1000, undeliveredKeep: 500, now: Date.now() }).pruned.length === 0);
 		// keepMinimum protects even ancient records when nothing is young.
 		// kept counts both delivered and undelivered retained (recent + undelivered).
@@ -1268,7 +1280,9 @@ function check(name, cond, extra) {
 		await tick();
 		check("duplicate envelope injects once", meshSends.grand.length === dupeSendsBase + 1, JSON.stringify(meshSends.grand.length));
 		check("duplicate envelope audits once", registry.readAgentMessages(meshAgentDir, "mesh-grand").length === dupeAuditBase + 1, JSON.stringify(registry.readAgentMessages(meshAgentDir, "mesh-grand").length));
-		// Parked mesh texts flush on before_settle (last chance before death).
+		// Mesh messages to a busy target inject with triggerTurn=true: on the
+		// live host that queues them for the current/next step, and after an
+		// aborted turn it resumes the session with the parked interrupt.
 		const parkSends = [];
 		const parkHandlers = new Map();
 		const parkTools = new Map();
@@ -1284,58 +1298,55 @@ function check(name, cond, extra) {
 		await parkHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "park-me" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false, isIdle: () => parkIdle });
 		delete process.env.PI_SUBAGENT_RUN_ID;
 		delete process.env.PI_SUBAGENT_ROOT_ID;
-		const parkFrame = `${JSON.stringify({ v: 1, type: "steer", from: "park-sender", to: "park-me", id: "park-probe-1", seq: 1, payload: { text: "parked hello" } })}\n`;
-		await new Promise((resolvePark, rejectPark) => {
+		const sendParkFrame = (frame) => new Promise((resolvePark, rejectPark) => {
 			const sock = net.createConnection(mesh.meshSocketPath(mesh.meshSocketDir(meshAgentDir), "park-me"));
 			sock.on("error", rejectPark);
 			sock.on("data", () => { sock.end(); resolvePark(true); });
-			sock.on("connect", () => { sock.write(parkFrame); });
+			sock.on("connect", () => { sock.write(frame); });
 		});
-		await tick(); await tick();
-		check("busy receipt parks without injecting", parkSends.length === 0, JSON.stringify(parkSends.length));
+		const parkFrame = `${JSON.stringify({ v: 1, type: "steer", from: "park-sender", to: "park-me", id: "park-probe-1", seq: 1, payload: { text: "parked hello" } })}\n`;
+		await sendParkFrame(parkFrame);
+		check("busy mesh steer injects immediately", await until(() => parkSends.some((s) => String(s.message.content).includes("parked hello"))), JSON.stringify(parkSends.length));
+		const busySteer = parkSends.find((s) => String(s.message.content).includes("parked hello"));
+		check("busy mesh steer queues as steer", busySteer?.options?.deliverAs === "steer", JSON.stringify(busySteer?.options));
+		check("busy mesh steer can trigger a turn", busySteer?.options?.triggerTurn === true, JSON.stringify(busySteer?.options));
+		const followFrame = `${JSON.stringify({ v: 1, type: "followUp", from: "park-sender", to: "park-me", id: "park-probe-follow", seq: 2, payload: { text: "busy follow" } })}\n`;
+		await sendParkFrame(followFrame);
+		check("busy mesh followUp injects immediately", await until(() => parkSends.some((s) => String(s.message.content).includes("busy follow"))), JSON.stringify(parkSends.length));
+		const busyFollow = parkSends.find((s) => String(s.message.content).includes("busy follow"));
+		check("busy mesh followUp keeps its mode", busyFollow?.options?.deliverAs === "followUp", JSON.stringify(busyFollow?.options));
+		check("busy mesh followUp can trigger a turn", busyFollow?.options?.triggerTurn === true, JSON.stringify(busyFollow?.options));
 		parkIdle = true;
 		parkHandlers.get("agent_before_settle")({});
-		check("before_settle flushes the parked text", await until(() => parkSends.some((s) => String(s.message.content).includes("parked hello"))), JSON.stringify(parkSends));
-		// A parked steer downgrades to follow-up on flush: the redirect moment
-		// passed while it waited, and a late steer aborts the target's turn.
-		const parkedFlush = parkSends.find((s) => String(s.message.content).includes("parked hello"));
-		check("parked steer flushes as steer", parkedFlush?.options?.deliverAs === "steer", JSON.stringify(parkedFlush?.options));
-		check("parked flush never force-triggers", parkedFlush?.options?.triggerTurn !== true, JSON.stringify(parkedFlush?.options));
-		// A mesh steer that finds the target idle downgrades too: mesh senders
-		// never know the target state, so only the live channel may redirect.
-		const idleFrame = `${JSON.stringify({ v: 1, type: "steer", from: "park-sender", to: "park-me", id: "park-probe-2", seq: 2, payload: { text: "idle hello" } })}\n`;
-		await new Promise((resolveIdle, rejectIdle) => {
-			const sock = net.createConnection(mesh.meshSocketPath(mesh.meshSocketDir(meshAgentDir), "park-me"));
-			sock.on("error", rejectIdle);
-			sock.on("data", () => { sock.end(); resolveIdle(true); });
-			sock.on("connect", () => { sock.write(idleFrame); });
-		});
+		await tick(); await tick();
+		check("before_settle does not duplicate injected mesh messages", parkSends.filter((s) => String(s.message.content).includes("parked hello")).length === 1, JSON.stringify(parkSends.length));
+		const idleFrame = `${JSON.stringify({ v: 1, type: "steer", from: "park-sender", to: "park-me", id: "park-probe-2", seq: 3, payload: { text: "idle hello" } })}\n`;
+		await sendParkFrame(idleFrame);
 		const idleArrived = await until(() => parkSends.some((s) => String(s.message.content).includes("idle hello")));
 		const idleSend = parkSends.find((s) => String(s.message.content).includes("idle hello"));
 		check("idle mesh steer injects as steer", idleArrived && idleSend?.options?.deliverAs === "steer", JSON.stringify(idleSend?.options));
 		check("idle inject still triggers the turn", idleArrived && idleSend?.options?.triggerTurn === true, JSON.stringify(idleSend?.options));
-		// Interrupt over the mesh stops the tool call on arrival: no park,
-		// no trigger into busy work, abort from the target's own handle.
-		// Proven on the live park instance (its socket already flows).
+		// Interrupt over the mesh on a busy target: audit, mark the target as
+		// interrupting, abort its turn, hold the text, and inject it as a new
+		// turn when the aborted run settles (agent_settled).
 		const intRecvAborts = [];
 		parkHandlers.get("agent_start")({}, { signal: new AbortController().signal, abort: () => { intRecvAborts.push(true); } });
 		const intFrame = (id, text) => `${JSON.stringify({ v: 1, type: "interrupt", from: "park-sender", to: "park-me", id, seq: 1, payload: { text } })}\n`;
-		const sendIntFrame = (frame) => new Promise((resolveInt, rejectInt) => {
-			const sock = net.createConnection(mesh.meshSocketPath(mesh.meshSocketDir(meshAgentDir), "park-me"));
-			sock.on("error", rejectInt);
-			sock.on("data", () => { sock.end(); resolveInt(true); });
-			sock.on("connect", () => { sock.write(frame); });
-		});
 		parkIdle = false;
+		if (typeof registry.clearInterrupting === "function") registry.clearInterrupting(meshAgentDir, "park-me");
 		const intBusyBase = parkSends.length;
-		await sendIntFrame(intFrame("int-probe-1", "stop now"));
-		check("busy interrupt queues without forcing", await until(() => parkSends.slice(intBusyBase).some((s) => String(s.message.content).includes("stop now") && s.options && s.options.triggerTurn !== true)), JSON.stringify(parkSends.length));
-		check("busy interrupt injects as steer", parkSends.slice(intBusyBase).some((s) => String(s.message.content).includes("stop now") && s.options && s.options.deliverAs === "steer"), JSON.stringify(parkSends.slice(intBusyBase).map((s) => s.options)));
-		check("busy interrupt aborts the tool call", intRecvAborts.length === 1, JSON.stringify(intRecvAborts.length));
-		check("interrupt audited as applied", await until(() => registry.readAgentMessages(meshAgentDir, "park-me").some((m) => m.text === "stop now")), "audit");
+		await sendParkFrame(intFrame("int-probe-1", "stop now"));
+		check("busy interrupt aborts the tool call", await until(() => intRecvAborts.length === 1), JSON.stringify(intRecvAborts.length));
+		check("busy interrupt marks the aborted run", await until(() => registry.isInterrupting?.(meshAgentDir, "park-me") === true), "marker");
+		check("busy interrupt audits before abort", await until(() => registry.readAgentMessages(meshAgentDir, "park-me").some((m) => m.text === "stop now")), "audit");
+		check("busy interrupt holds text until the aborted run settles", !parkSends.slice(intBusyBase).some((s) => String(s.message.content).includes("stop now")), JSON.stringify(parkSends.slice(intBusyBase).map((s) => s.message.content)));
 		parkIdle = true;
+		parkSends.length = intBusyBase;
+		parkHandlers.get("agent_settled")({});
+		check("aborted settle injects the interrupt text as a new turn", await until(() => parkSends.some((s) => String(s.message.content).includes("stop now") && s.options && s.options.triggerTurn === true && s.options.deliverAs === "steer")), JSON.stringify(parkSends.map((s) => s.options)));
+		if (typeof registry.clearInterrupting === "function") registry.clearInterrupting(meshAgentDir, "park-me");
 		const intIdleBase = parkSends.length;
-		await sendIntFrame(intFrame("int-probe-2", "start now"));
+		await sendParkFrame(intFrame("int-probe-2", "start now"));
 		check("idle interrupt starts the turn", await until(() => parkSends.slice(intIdleBase).some((s) => String(s.message.content).includes("start now") && s.options && s.options.triggerTurn === true)), JSON.stringify(parkSends.length));
 		check("idle interrupt never aborts", intRecvAborts.length === 1, JSON.stringify(intRecvAborts.length));
 		// Failed binds leave a parent-visible marker, back off across tool
@@ -2190,6 +2201,11 @@ function check(name, cond, extra) {
 	});
 	const intReceipt = await intTools.get("send_to_subagent").execute("send-int", { target: "me/int-child", mode: "interrupt", message: "stop that" }, undefined, undefined, intSpawnCtx);
 	await waitGate(intGate, intRow.runId, 2);
+	const intCommands = gateTrace(intGate, intRow.runId);
+	const intAbortIndex = intCommands.findIndex((entry) => entry.type === "abort");
+	const intPromptIndex = intCommands.findIndex((entry, index) => index > intAbortIndex && entry.type === "prompt" && entry.message === "stop that");
+	check("interrupt aborts the current run first", intAbortIndex >= 0, JSON.stringify(intCommands));
+	check("interrupt prompts the message after abort", intPromptIndex > intAbortIndex, JSON.stringify(intCommands));
 	releaseGate(intGate, intRow.runId, 2);
 	const intDone = await waitRecord(spawnAgentDir, intRow.runId, (record) => registry.isTerminalStatus(record.status));
 	if (savedIntRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
@@ -2203,6 +2219,39 @@ function check(name, cond, extra) {
 	check("interrupt receipt promises immediate delivery", intReceipt.content[0].text.includes("Interrupted") && intReceipt.content[0].text.includes("at once"), intReceipt.content[0].text);
 	check("interrupted run continues to completion", intDone?.status === "completed", intDone && `${intDone.status} ${intDone.latestText}`);
 	check("interrupted run processes the message", (intDone?.latestText ?? "").includes("stop that"), intDone && `${intDone.status} ${intDone.latestText}`);
+	check("interrupt marker cleared by next run", typeof registry.isInterrupting !== "function" || registry.isInterrupting(spawnAgentDir, intRow.runId) === false);
+	// Monitor-side interrupt bridge: an aborted settle with an interrupting marker
+	// must not settle or reap the record. The next live message starts run 2 in
+	// place, exactly like the target's own aborted settle continuation.
+	const abortFirstGate = newGateDir("interrupt-abort-first");
+	let abortFirstRec;
+	await withEnv({ FAKE_GATE_DIR: abortFirstGate, FAKE_MODE: "abort-first" }, async () => {
+		abortFirstRec = await spawn.startSubagent({ task: "abort-first-task", name: "abort-first-child" }, baseCtx());
+		await waitGate(abortFirstGate, abortFirstRec.runId, 1);
+	});
+	if (typeof registry.markInterrupting === "function") registry.markInterrupting(spawnAgentDir, abortFirstRec.runId);
+	releaseGate(abortFirstGate, abortFirstRec.runId, 1);
+	await until(() => {
+		const current = registry.readRecords(spawnAgentDir).find((record) => record.runId === abortFirstRec.runId);
+		return (typeof registry.isInterrupting === "function" && !registry.isInterrupting(spawnAgentDir, abortFirstRec.runId)) || (current && registry.isTerminalStatus(current.status));
+	});
+	const afterAbort = registry.readRecords(spawnAgentDir).find((record) => record.runId === abortFirstRec.runId);
+	check("interrupting abort settle keeps record live", !!afterAbort && !registry.isTerminalStatus(afterAbort.status), afterAbort && `${afterAbort.status} ${afterAbort.activity}`);
+	check("interrupting marker consumed by abort settle", typeof registry.isInterrupting === "function" && registry.isInterrupting(spawnAgentDir, abortFirstRec.runId) === false);
+	let abortFirstChannel;
+	if (afterAbort && !registry.isTerminalStatus(afterAbort.status)) {
+		abortFirstChannel = await spawn.sendSubagentMessage(afterAbort, "after abort turn", undefined, "steer");
+		check("message after interrupting abort uses live channel", abortFirstChannel === "live", String(abortFirstChannel));
+		if (abortFirstChannel === "live") {
+			await waitGate(abortFirstGate, abortFirstRec.runId, 2);
+			releaseGate(abortFirstGate, abortFirstRec.runId, 2);
+			const abortFirstDone = await waitRecord(spawnAgentDir, abortFirstRec.runId, (record) => record.status === "completed" && record.latestText === "steered: after abort turn");
+			check("interrupted session accepts the next turn in place", abortFirstDone?.latestText === "steered: after abort turn", abortFirstDone && `${abortFirstDone.status} ${abortFirstDone.latestText}`);
+		}
+	} else {
+		check("message after interrupting abort uses live channel", false, afterAbort?.status);
+	}
+	if (typeof registry.clearInterrupting === "function") registry.clearInterrupting(spawnAgentDir, abortFirstRec.runId);
 	const followAccepted = await spawn.sendSubagentMessage(followRow, "after your work", undefined, "followUp");
 	check("followUp to a running child is accepted", followAccepted === "live", String(followAccepted));
 	releaseGate(followGate, followRec.runId, 1);

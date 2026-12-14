@@ -50,7 +50,7 @@ spawn_agent({
 })
 ```
 
-Use `check_subagents` to read bodies (it never blocks; finish your turn to receive a completion notice when a child finishes):
+Use `check_subagents` to read bodies (it never blocks). Waiting is event-driven: when you have nothing else to do, finish your turn and the completion notice wakes you. Do not sleep or poll to wait on children:
 
 ```text
 check_subagents()
@@ -116,7 +116,7 @@ send_to_subagent({ target: "../sibling", message: "When done, also audit the log
 
 Works on running, finished, cancelled, failed, AND queued runs. A finished or cancelled run whose process is still alive (a settled parent with live children) takes the message as a new turn in place; if that process is gone, the run resumes from its transcript in a fresh process as a new execution — the record keeps its parent (no ownership theft) and the resuming session only lends its concurrency slot. Process liveness is an optimisation only: settled parents with live children receive messages and child-completion notifications whether or not their process was reaped. A failed target cannot receive: its message is forwarded to its nearest healthy ancestor (or the root). Never resume a subagent session with pi's own `pi -r` picker instead: the manual resume forks a divergent transcript the tree knows nothing about (records, result claiming, and cost attribution all still point at the original), so interact through these tools and use `-r` on subagent files for read-only archaeology at most. Names are required and unique among siblings so paths never go ambiguous; reload adoption suffixes past clashes automatically. Messaging a queued or starting run parks the message until its session starts. Every cross message is appended to the target's audit log (`<run>.messages.json` beside its record).
 
-Receipts name the transport honestly. Owned children go over the live channel (`... over its live channel. It applies after the current tool call.`); everything else goes by socket mesh (`... received, delivers after its current tool call` — receipt means the target's socket acknowledged it, not that it has read it). A busy session cannot take an injection, so mesh arrivals park and flush in order without triggering; the host applies each message at its boundary. Interrupts never park. The target queues the steer and aborts its own turn with its per-turn handle. A stopped tool call drains the message at the boundary. A starting target has no turn yet. Its interrupt waits as a steer until the session starts. The sender retries after any transport failure, so the same message can arrive twice; the receiver deduplicates by envelope id (second copy still acknowledged, never audited or injected). A session whose socket never binds records a `<run>.mesh-offline` marker (error plus consecutive failures) that its parent's `check_subagents` rows surface as `· mesh offline`; binds retry with count-based backoff across tool executes, and the marker clears on success.
+Receipts name the transport honestly. Owned children go over the live channel (`... over its live channel. It applies after the current tool call.`); everything else goes by socket mesh (`... received, delivers after its current tool call` — receipt means the target's socket acknowledged it, not that it has read it). Mesh arrivals are handed to the host immediately with `triggerTurn`: while the target is busy the host queues them and applies each at its boundary (steer after the tool call, follow-up at settle); an idle target starts a turn. For a supervision-line interrupt, the target writes a `<run>.interrupting` marker, aborts its own turn with its per-turn handle, and holds the text until the aborted run settles; it then injects the text as a fresh turn. The parent monitor consumes the marker on the aborted settle and keeps the record and process live instead of cancelling them; a failed bridge clears the marker so a natural abort still cancels. A starting target has no turn yet. Its interrupt waits as a steer until the session starts. The sender retries after any transport failure, so the same message can arrive twice; the receiver deduplicates by envelope id (second copy still acknowledged, never audited or injected). A session whose socket never binds records a `<run>.mesh-offline` marker (error plus consecutive failures) that its parent's `check_subagents` rows surface as `· mesh offline`; binds retry with count-based backoff across tool executes, and the marker clears on success.
 
 ### `cancel_subagent`
 
@@ -200,7 +200,7 @@ Source files live in `extensions/subagents`, organized by responsibility:
 - `index.ts` — Pi registration, lifecycle hooks, tools, and UI wiring
 - `delivery.ts` — one target-delivery path: failed-node forwarding, live channel, queued parking, transcript resume
 - `config.ts` — settings validation and precedence
-- `registry.ts` — atomic run records, tree-path resolution, pending-message and audit sidecars
+- `registry.ts` — atomic run records, tree-path resolution, pending-message/audit/interrupt markers
 - `mesh.ts` — one Unix socket per live session: tree-wide steer/followUp delivery, settle notices, presence waits
 - `spawn-agent.ts` — RPC process control, concurrency, cancellation, depth enforcement, mesh sending
 - `self-report.ts` — orphan completion: finalize own record at settle, wake through `delivery.ts`
