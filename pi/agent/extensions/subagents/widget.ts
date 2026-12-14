@@ -1,8 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { statSync } from "node:fs";
 import { newProgressSyncState, subtreeBusy, syncTerminalProgress, type ProgressSyncState } from "./progress.ts";
-import { descendantsOf, executionResultKey, getCachedRecords, hideUncollectedRow, isTerminalStatus, listFooterDismissed, registryDir, type UncollectedHideGate } from "./registry.ts";
+import { descendantsOf, executionResultKey, getCachedRecords, hideUncollectedRow, isTerminalStatus, listFooterDismissed, recordGeneration, type UncollectedHideGate } from "./registry.ts";
 import type { AgentRecord } from "./types.ts";
 
 /** How often the live activity line is refreshed. 2s: the line is passive
@@ -81,19 +80,15 @@ export class SubagentStatusWidget implements Component {
 	}
 
 	/** Outstanding descendants: not yet read by their direct parent. */
-	private dismissedCache: { mtimeMs: number; keys: Set<string> } = { mtimeMs: -1, keys: new Set() };
+	private dismissedCache: { generation: string | undefined; keys: Set<string> } = { generation: undefined, keys: new Set() };
 
-	/** Runs I dismissed, memoized on the runs-dir mtime so idle refreshes scan nothing. */
+	/** Runs I dismissed, memoized on the registry generation token so idle
+	 * refreshes scan nothing while rapid writes cannot hide behind one mtime. */
 	private dismissedByMe(): Set<string> {
-		let mtimeMs = this.dismissedCache.mtimeMs;
-		try {
-			mtimeMs = statSync(registryDir(this.agentDir)).mtimeMs;
-		} catch {
-			return this.dismissedCache.keys;
-		}
-		if (mtimeMs !== this.dismissedCache.mtimeMs) {
+		const generation = recordGeneration(this.agentDir);
+		if (generation !== this.dismissedCache.generation) {
 			try {
-				this.dismissedCache = { mtimeMs, keys: new Set(listFooterDismissed(this.agentDir, this.currentRunId)) };
+				this.dismissedCache = { generation, keys: new Set(listFooterDismissed(this.agentDir, this.currentRunId)) };
 			} catch {
 				// Keep the stale set; the next tick retries.
 			}

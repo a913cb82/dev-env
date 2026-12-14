@@ -532,6 +532,11 @@ function readGeneration(agentDir: string): string {
 	}
 }
 
+/** Current registry mutation token; changes on every record/marker write. */
+export function recordGeneration(agentDir: string): string {
+	return readGeneration(agentDir);
+}
+
 /** Record a mutation for cross-process readers. Called after the write it
  * describes, never before: a reader must not cache pre-write records under
  * a post-write token. The token is unique per bump, so no read-modify-write
@@ -671,32 +676,56 @@ function isValidPendingMessage(value: unknown): value is PendingAgentMessage {
 	);
 }
 
+function makePendingMessage(message: { from: string; mode: SubagentMessageMode; text: string }): PendingAgentMessage {
+	return {
+		...message,
+		mode: message.mode === "followUp" ? "followUp" : "steer",
+		id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+		createdAt: new Date().toISOString(),
+	};
+}
+
+function appendPendingMessage(agentDir: string, runId: string, entry: PendingAgentMessage): void {
+	mkdirSync(registryDir(agentDir), { recursive: true, mode: 0o700 });
+	const target = pendingPath(agentDir, runId);
+	let queued: PendingAgentMessage[] = [];
+	try {
+		const existing = JSON.parse(readFileSync(target, "utf8"));
+		if (Array.isArray(existing)) queued = existing.filter(isValidPendingMessage);
+	} catch {
+		// Absent or corrupt: a corrupt queue is replaced, never merged.
+	}
+	queued.push(entry);
+	atomicWrite(target, `${JSON.stringify(queued)}\n`);
+}
+
 /** Park a message for a queued/starting run; its session_start drains the queue. */
 export async function queuePendingMessage(
 	agentDir: string,
 	runId: string,
 	message: { from: string; mode: SubagentMessageMode; text: string },
 ): Promise<PendingAgentMessage> {
-	const entry: PendingAgentMessage = {
-		...message,
-		mode: message.mode === "followUp" ? "followUp" : "steer",
-		id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-		createdAt: new Date().toISOString(),
-	};
-	await withRecordLock(agentDir, runId, () => {
-		mkdirSync(registryDir(agentDir), { recursive: true, mode: 0o700 });
-		const target = pendingPath(agentDir, runId);
-		let queued: PendingAgentMessage[] = [];
-		try {
-			const existing = JSON.parse(readFileSync(target, "utf8"));
-			if (Array.isArray(existing)) queued = existing.filter(isValidPendingMessage);
-		} catch {
-			// Absent or corrupt: a corrupt queue is replaced, never merged.
-		}
-		queued.push(entry);
-		atomicWrite(target, `${JSON.stringify(queued)}\n`);
-	});
+	const entry = makePendingMessage(message);
+	await withRecordLock(agentDir, runId, () => appendPendingMessage(agentDir, runId, entry));
 	return entry;
+}
+
+/** Park only while the run is still queued (not yet started), under the same
+ * lock the launch path takes before spawning. Returns undefined when the run
+ * already left the queue so the caller can deliver over a live channel. */
+export async function queuePendingMessageIfQueued(
+	agentDir: string,
+	runId: string,
+	message: { from: string; mode: SubagentMessageMode; text: string },
+): Promise<PendingAgentMessage | undefined> {
+	const entry = makePendingMessage(message);
+	const parked = await withRecordLock(agentDir, runId, () => {
+		const current = readRecords(agentDir).find((record) => record.runId === runId);
+		if (!current || current.status !== "queued") return false;
+		appendPendingMessage(agentDir, runId, entry);
+		return true;
+	});
+	return parked ? entry : undefined;
 }
 
 /** Take and remove every parked message for a run, oldest first. */

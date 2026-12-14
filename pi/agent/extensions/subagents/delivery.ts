@@ -1,5 +1,5 @@
 import { deliverMeshMessage, meshSocketDir } from "./mesh.ts";
-import { forwardTargetForFailed, getCachedRecords, isProcessAlive, isTerminalStatus, queuePendingMessage } from "./registry.ts";
+import { forwardTargetForFailed, getCachedRecords, isProcessAlive, isTerminalStatus, queuePendingMessage, queuePendingMessageIfQueued } from "./registry.ts";
 import { meshSenderFor, resumeSubagent, sendSubagentMessage, type SpawnContext, type SubagentSendChannel } from "./spawn-agent.ts";
 import { normalizeMessageMode, type AgentRecord, type SubagentMessageMode } from "./types.ts";
 
@@ -96,6 +96,20 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 		return { kind: "root", runId: rootRunId, failed, text };
 	}
 
+	// A genuinely queued target parks immediately under the launch lock; no
+	// mesh wait is needed (and no wait can race the session-start drain). If
+	// the run left the queue in between, refresh and take the live path.
+	if (options.queueIfNotStarted && target.status === "queued") {
+		const parked = await queuePendingMessageIfQueued(options.agentDir, target.runId, {
+			from: options.fromRunId,
+			mode,
+			text,
+		});
+		if (parked) return { kind: "queued", record: target, failed, text };
+		const current = getCachedRecords(options.agentDir).find((record) => record.runId === target!.runId) ?? target;
+		if (current.status === "failed") return { kind: "failed", record: current, failed, text };
+		target = current;
+	}
 	const sender = {
 		...meshSenderFor(options.agentDir, options.fromRunId),
 		...(options.meshWaitMs !== undefined ? { waitMs: options.meshWaitMs } : {}),

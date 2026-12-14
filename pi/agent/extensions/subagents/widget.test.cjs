@@ -219,6 +219,20 @@ function check(name, cond, extra) {
 	check("dismissal sidecar persists the key",
 		registry.listFooterDismissed(dir, "me").includes("dismissal-key"),
 		JSON.stringify(registry.listFooterDismissed(dir, "me")));
+	// Dismissal cache must not trust directory mtime (coarse filesystems reuse
+	// stamps); a fresh sidecar hides a row even when the dir mtime is unchanged.
+	const dir5 = fs.mkdtempSync(path.join(os.tmpdir(), "widget-"));
+	registry.saveRecord(dir5, rec("target", "me", "completed", 1));
+	const pinnedTime = new Date(Math.floor(Date.now() / 1000) * 1000);
+	fs.utimesSync(registry.registryDir(dir5), pinnedTime, pinnedTime);
+	const foot8 = new widget.SubagentStatusWidget({ requestRender() {} }, theme, dir5, "me");
+	check("fresh terminal row is visible before dismissal", foot8.render(200).some((line) => line.includes("target")), JSON.stringify(foot8.render(200)));
+	const targetRec = registry.readRecords(dir5).find((r) => r.runId === "target");
+	registry.markFooterDismissed(dir5, targetRec, "me", registry.executionResultKey(targetRec));
+	fs.utimesSync(registry.registryDir(dir5), pinnedTime, pinnedTime);
+	foot8.invalidate();
+	check("dismissal hides a row even when the runs-dir mtime is unchanged", !foot8.render(200).some((line) => line.includes("target")), JSON.stringify(foot8.render(200)));
+	foot8.dispose();
 
 	console.log(failures === 0 ? "\nAll widget tests passed." : `\n${failures} widget test(s) failed.`);
 	process.exit(failures === 0 ? 0 : 1);

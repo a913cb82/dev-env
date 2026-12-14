@@ -1209,11 +1209,11 @@ function check(name, cond, extra) {
 			sock.on("connect", () => { sock.write(dupeFrame); sock.write(dupeFrame); });
 		});
 		check("duplicate envelope acked twice", await until(() => meshSends.grand.length >= dupeSendsBase + 1), JSON.stringify(meshSends.grand.length));
-		// Give the duplicate full room through record-lock serialization,
-		// then assert singularity (a bare tick races the lock handoff).
-		await until(() => meshSends.grand.length >= dupeSendsBase + 2);
+		// The server dedupes synchronously before handing off, so once the first
+		// copy has landed, flushing macro tasks proves the duplicate never does.
+		await tick();
+		await tick();
 		check("duplicate envelope injects once", meshSends.grand.length === dupeSendsBase + 1, JSON.stringify(meshSends.grand.length));
-		await until(() => registry.readAgentMessages(meshAgentDir, "mesh-grand").length >= dupeAuditBase + 2);
 		check("duplicate envelope audits once", registry.readAgentMessages(meshAgentDir, "mesh-grand").length === dupeAuditBase + 1, JSON.stringify(registry.readAgentMessages(meshAgentDir, "mesh-grand").length));
 		// Parked mesh texts flush on before_settle (last chance before death).
 		const parkSends = [];
@@ -1384,6 +1384,19 @@ function check(name, cond, extra) {
 		const queuedResult = await meshSend.execute("mesh-queue", { target: "me/mesh-queued", message: "wake up" }, undefined, undefined, {});
 		check("queued target parks the message", queuedResult.content[0].text.includes("Queued"), queuedResult.content[0].text);
 		check("pending sidecar exists", (await registry.drainPendingMessages(meshAgentDir, "mesh-queued")).length === 1);
+		{
+			const queueDir = path.join(sandbox, "queue-status-agent");
+			registry.saveRecord(queueDir, mk("q-queued", "root", { status: "queued" }));
+			registry.saveRecord(queueDir, mk("q-starting", "root", { status: "starting" }));
+			const helper = registry.queuePendingMessageIfQueued;
+			if (typeof helper !== "function") check("queued park helper exists", false);
+			else {
+				const parked = await helper(queueDir, "q-queued", { from: "root", mode: "steer", text: "early" });
+				check("queued park accepts a queued target", parked !== undefined && (await registry.drainPendingMessages(queueDir, "q-queued")).length === 1);
+				const skipped = await helper(queueDir, "q-starting", { from: "root", mode: "steer", text: "late" });
+				check("queued park skips a target that already started", skipped === undefined && (await registry.drainPendingMessages(queueDir, "q-starting")).length === 0);
+			}
+		}
 		await registry.queuePendingMessage(meshAgentDir, "mesh-queued", { from: "mesh-parent", mode: "followUp", text: "wake up" });
 		await startMeshInstance("queued", "mesh-queued");
 		check("pending drains on session start", await until(() => meshSends.queued.some((s) => String(s.message.content).includes("wake up"))), JSON.stringify(meshSends.queued));
