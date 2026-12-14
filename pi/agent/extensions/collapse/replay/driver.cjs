@@ -111,7 +111,9 @@ function contextEntries(entries) {
   return out;
 }
 
-function createWorld(PIloaded, { width = 100, hideThinkingBlock = true, clock } = {}) {
+const DEFAULT_CLOCK = 1700000000000;
+
+function createWorld(PIloaded, { width = 100, hideThinkingBlock = true, clock = { value: DEFAULT_CLOCK } } = {}) {
   const { mod, tui } = PIloaded;
   resetAll(mod);
   // Production modules start in the history phase (see trace.ts). The
@@ -174,9 +176,24 @@ function createWorld(PIloaded, { width = 100, hideThinkingBlock = true, clock } 
 // convergence: the first detach often vetoes on the stock label, the
 // relabel fixes it, the next detach lands. Mirrors multi-poll healing.
 function ticks(world, n = 3) {
-  for (let i = 0; i < n; i++) {
-    try { world.mod.collapseTick(world.pi); } catch {}
-  }
+  for (let i = 0; i < n; i++) world.mod.collapseTick(world.pi);
+}
+
+/** Pin Date.now to this world's deterministic clock for the duration of fn.
+ *  Every renderer/timer path reads Date.now directly, so clock support must
+ *  cover restore, live ops, reload, ticks and screenshots, not only runLive. */
+function installClock(world) {
+  const realNow = Date.now;
+  if (world.clock) Date.now = () => world.clock.value;
+  return () => { Date.now = realNow; };
+}
+function withWorldClockSync(world, fn) {
+  const restore = installClock(world);
+  try { return fn(); } finally { restore(); }
+}
+async function withWorldClock(world, fn) {
+  const restore = installClock(world);
+  try { return await fn(); } finally { restore(); }
 }
 
 const msgId = (() => { let n = 0; return (p) => `${p ?? "m"}-${++n}`; })();
@@ -230,7 +247,7 @@ function mountTool(world, name, toolCallId, args, { partial = false, started = f
     const at = world.chat.children.indexOf(host);
     return at > 0 ? world.chat.children[at - 1] : undefined;
   };
-  try { world.mod.wrapToolComponent?.(host, world.pi, prevOf); } catch {}
+  world.mod.wrapToolComponent?.(host, world.pi, prevOf);
   if (started) {
     host.markExecutionStarted();
     host.setArgsComplete();
@@ -352,20 +369,24 @@ function mountSummary(world, entry) {
 // manager already holds them), then mount every entry oldest-first,
 // then converge over several poll ticks.
 async function restore(world, entries) {
-  for (const entry of entries) world.entries.push(entry);
-  await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
-  mountEntries(world, contextEntries(entries));
-  ticks(world);
+  return withWorldClock(world, async () => {
+    for (const entry of entries) world.entries.push(entry);
+    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    mountEntries(world, contextEntries(entries));
+    ticks(world);
+  });
 }
 
 // Restore variant for `pi -r`: history mounts BEFORE session_start (the
 // registry is non-empty when the event lands, so the start seals instead
 // of arming). Same converge after.
 async function restoreLate(world, entries) {
-  for (const entry of entries) world.entries.push(entry);
-  mountEntries(world, contextEntries(entries));
-  await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
-  ticks(world);
+  return withWorldClock(world, async () => {
+    for (const entry of entries) world.entries.push(entry);
+    mountEntries(world, contextEntries(entries));
+    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    ticks(world);
+  });
 }
 
 function persist(world, entry) {
@@ -424,13 +445,7 @@ async function finishMessage(world, message, messageId) {
 }
 
 async function runLive(world, ops) {
-  const savedNow = Date.now;
-  try {
-    if (world.clock) Date.now = () => world.clock.value;
-    await runOps(world, ops);
-  } finally {
-    Date.now = savedNow;
-  }
+  return withWorldClock(world, () => runOps(world, ops));
 }
 
 async function runOps(world, ops) {
@@ -440,7 +455,7 @@ async function runOps(world, ops) {
       /** @type {any} */
       const message = {
         role: "custom", customType: op.customType ?? "custom",
-        content: op.text ?? "", timestamp: Date.now(),
+        content: op.text ?? "", timestamp: op.timestamp ?? Date.now(),
       };
       await world.fire("message_start", { message }, {});
       const comp = new world.PI.CustomMessageComponent(
@@ -452,12 +467,15 @@ async function runOps(world, ops) {
       persist(world, { id: msgId("e"), type: "custom_message", message });
     } else if (op.op === "user") {
       /** @type {any} */
-      const message = { role: "user", content: [{ type: "text", text: op.text }] };
+      const userTimestamp = op.timestamp ?? Date.now();
+      const message = {
+        role: "user", content: [{ type: "text", text: op.text }], timestamp: userTimestamp,
+      };
       // Pi emits message_start/message_end for the user's own message. The
       // extension sees both before SessionManager appends it.
       await world.fire("message_start", { message }, {});
       const comp = new world.PI.UserMessageComponent(
-        op.text, world.PI.mdTheme, 1, [], msgId("u"), Date.now());
+        op.text, world.PI.mdTheme, 1, [], msgId("u"), userTimestamp);
       world.chat.addChild(comp);
       world.log("ui", "message_mount", { message });
       await world.fire("message_end", { message }, {});
@@ -584,15 +602,18 @@ async function runOps(world, ops) {
 // session_start, then emits session_start(reason reload). Keep the entries
 // and dimensions; replace everything the module owns.
 async function reload(world) {
-  await world.fire("session_shutdown", { reason: "reload" }, {});
-  const entries = [...world.entries];
-  const width = world.width;
-  const hideThinkingBlock = world.settings.hideThinkingBlock;
-  const fresh = await loadPi();
-  const next = createWorld(fresh, { width, hideThinkingBlock });
-  await restoreLate(next, entries);
-  Object.assign(world, next);
-  return world;
+  return withWorldClock(world, async () => {
+    await world.fire("session_shutdown", { reason: "reload" }, {});
+    const entries = [...world.entries];
+    const width = world.width;
+    const hideThinkingBlock = world.settings.hideThinkingBlock;
+    const clock = { value: world.clock?.value ?? DEFAULT_CLOCK };
+    const fresh = await loadPi();
+    const next = createWorld(fresh, { width, hideThinkingBlock, clock });
+    await restoreLate(next, entries);
+    Object.assign(world, next);
+    return world;
+  });
 }
 
 const stripLine = (line) => String(line)
@@ -602,33 +623,35 @@ const stripLine = (line) => String(line)
 
 // The screenshot: every mounted child rendered at width, plain text.
 function dump(world) {
-  const lines = [];
-  for (const child of world.chat.children) {
-    try {
+  return withWorldClockSync(world, () => {
+    const lines = [];
+    for (const child of world.chat.children) {
+      // A render exception must fail the replay, not turn into a printable
+      // line that some loose assertion could still pass.
       for (const line of child.render(world.width)) lines.push(stripLine(line));
-    } catch (e) {
-      lines.push(`<render-error: ${e?.message ?? e}>`);
     }
-  }
-  return { lines, text: lines.join("\n"), diag: world.mod.detachDiag() };
+    return { lines, text: lines.join("\n"), diag: world.mod.detachDiag() };
+  });
 }
 
 function openRun(world, toolCallId) {
-  // Click the extension row header exactly like the TUI test helper does.
-  // With the real host, the row lives in callRendererComponent; the click
-  // invalidates -> updateDisplay, so refresh the test-facing inner row.
-  const slot = world.toolComps.get(toolCallId);
-  if (!slot) throw new Error(`no mounted tool: ${toolCallId}`);
-  const host = slot.comp;
-  let inner = host.callRendererComponent ?? slot.inner;
-  if (inner?.children?.length === 1) {
-    inner.children[0]?.onMouse?.({ type: "click", button: "left" });
-    try { host.updateDisplay(); } catch { /* compared instead */ }
-    try { host.render(world.width); } catch { /* compared instead */ }
-    inner = host.callRendererComponent ?? inner;
-  }
-  slot.inner = inner;
-  return inner;
+  return withWorldClockSync(world, () => {
+    // Click the extension row header exactly like the TUI test helper does.
+    // With the real host, the row lives in callRendererComponent; the click
+    // invalidates -> updateDisplay, so refresh the test-facing inner row.
+    const slot = world.toolComps.get(toolCallId);
+    if (!slot) throw new Error(`no mounted tool: ${toolCallId}`);
+    const host = slot.comp;
+    let inner = host.callRendererComponent ?? slot.inner;
+    if (inner?.children?.length === 1) {
+      inner.children[0]?.onMouse?.({ type: "click", button: "left" });
+      host.updateDisplay();
+      host.render(world.width);
+      inner = host.callRendererComponent ?? inner;
+    }
+    slot.inner = inner;
+    return inner;
+  });
 }
 
 // Production startup, un-converged: push history, fire session_start (which
@@ -636,13 +659,15 @@ function openRun(world, toolCallId) {
 // leave the plan pending. The next poll (collapseTick) settles it — possibly
 // mid-turn, which is exactly where a re-plan can scatter live runs.
 async function armRestore(world, entries) {
-  for (const entry of entries) world.entries.push(entry);
-  await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
-  mountEntries(world, contextEntries(entries));
+  return withWorldClock(world, async () => {
+    for (const entry of entries) world.entries.push(entry);
+    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    mountEntries(world, contextEntries(entries));
+  });
 }
 
 function tickOnce(world) {
-  try { world.mod.collapseTick(world.pi); } catch {}
+  withWorldClockSync(world, () => world.mod.collapseTick(world.pi));
 }
 
 module.exports = {

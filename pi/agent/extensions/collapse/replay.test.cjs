@@ -11,6 +11,10 @@
 // Run: node replay.test.cjs
 const path = require("node:path");
 const fs = require("node:fs");
+const { preserveColumns, takeEnv } = require("./test-helpers.cjs");
+
+// Tests own the detach flag: never inherit it from the caller's shell.
+const restoreEnv = takeEnv(["COLLAPSE_HIDE_THINKING"]);
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -463,9 +467,11 @@ const loadFixture = (name) =>
     else await driver.restore(live, fx.restore);
     const early = driver.createWorld(PI, { width: 100 });
     await driver.restore(early, live.entries);
+    // The replay driver shares one module instance per PI: capture this
+    // world's screenshot before creating the next world resets its state.
+    const a = driver.dump(early).lines.join("\n");
     const late = driver.createWorld(PI, { width: 100 });
     await driver.restoreLate(late, live.entries);
-    const a = driver.dump(early).lines.join("\n");
     const b = driver.dump(late).lines.join("\n");
     check(`resume orders keep spacing: ${name}`, a === b,
       `--- start first ---\n${a}\n--- mount first ---\n${b}`);
@@ -490,7 +496,10 @@ const loadFixture = (name) =>
       lines.some((l) => l.includes("Header check done.")), lines.join("\n"));
     const header = lines.findIndex((l) => l.trim().startsWith("▸") && !/^\s*▸\d+ thinking/.test(l));
     const secs = /\b(\d+)s\b/.exec(lines[header] ?? "");
-    check("abort: the aborted tool has no false duration", header >= 0 && (!secs || secs[1] === "0"), JSON.stringify(lines[header]));
+    check("abort: the aborted tool has no false duration",
+      header >= 0 && lines[header].includes("1 bash") && lines[header].includes("1 error") &&
+      !!secs && secs[1] === "0",
+      JSON.stringify(lines[header]));
     // A message aborted WITHOUT tool calls: Pi appends the abort text itself.
     check("abort: abort text renders for a tool-less message",
       lines.some((l) => l.includes("Operation aborted")), lines.join("\n"));
@@ -864,20 +873,21 @@ const loadFixture = (name) =>
   // summaries. Dropping them from the replay model turned a real boundary
   // into adjacent blocks (and parity only read type:"message" lines).
   {
+    const T0 = 1700000000000;
     const world = driver.createWorld(PI, { width: 100 });
     const entries = [
       { id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "first" }] } },
       { id: "a1", type: "message", message: {
-        role: "assistant", timestamp: Date.now() - 2000,
+        role: "assistant", timestamp: T0 - 2000,
         content: [{ type: "toolCall", id: "h1", name: "bash", arguments: { command: "echo one" } }],
       } },
       { id: "r1", type: "message", message: {
         role: "toolResult", toolCallId: "h1", toolName: "bash",
         content: [{ type: "text", text: "one" }],
       } },
-      { id: "c1", type: "custom_message", customType: "note", content: [{ type: "text", text: "CUSTOM BOUNDARY" }], display: true, timestamp: Date.now() },
+      { id: "c1", type: "custom_message", customType: "note", content: [{ type: "text", text: "CUSTOM BOUNDARY" }], display: true, timestamp: T0 },
       { id: "a2", type: "message", message: {
-        role: "assistant", timestamp: Date.now() - 1000,
+        role: "assistant", timestamp: T0 - 1000,
         content: [{ type: "toolCall", id: "h2", name: "bash", arguments: { command: "echo two" } }],
       } },
       { id: "r2", type: "message", message: {
@@ -900,20 +910,21 @@ const loadFixture = (name) =>
   // after it. Planning from the raw branch put the summary between two tool
   // runs and produced touching headers with no visible content between them.
   {
+    const T0 = 1700000000000;
     const world = driver.createWorld(PI, { width: 100 });
     const entries = [
       { id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "first" }] } },
       { id: "a1", type: "message", message: {
-        role: "assistant", timestamp: Date.now() - 2000,
+        role: "assistant", timestamp: T0 - 2000,
         content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "echo one" } }],
       } },
       { id: "r1", type: "message", message: {
         role: "toolResult", toolCallId: "c1", toolName: "bash",
         content: [{ type: "text", text: "one" }],
       } },
-      { id: "cmp", type: "compaction", firstKeptEntryId: "a1", summary: "COMPACTION SUMMARY", timestamp: Date.now() },
+      { id: "cmp", type: "compaction", firstKeptEntryId: "a1", summary: "COMPACTION SUMMARY", timestamp: T0 },
       { id: "a2", type: "message", message: {
-        role: "assistant", timestamp: Date.now() - 1000,
+        role: "assistant", timestamp: T0 - 1000,
         content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "echo two" } }],
       } },
       { id: "r2", type: "message", message: {
@@ -1123,8 +1134,8 @@ const loadFixture = (name) =>
   // Relabelling through Pi's setter rebuilt its hidden-thinking child, which
   // then painted beside the run's own preview.
   {
-    const before = process.stdout.columns;
-    const setCols = (n) => Object.defineProperty(process.stdout, "columns", { value: n, configurable: true, writable: true });
+    const columns = preserveColumns();
+    const setCols = (n) => columns.set(n);
     setCols(100);
     try {
       const world = driver.createWorld(PI, { width: 100 });
@@ -1156,16 +1167,15 @@ const loadFixture = (name) =>
         open.filter((l) => l.includes("THINKING BODY")).length === 1,
         open.join("\n"));
     } finally {
-      if (before === undefined) delete process.stdout.columns;
-      else setCols(before);
+      columns.restore();
     }
   }
 
   // R33. Narrow terminals middle-truncate the managed label; ownership must
   // not depend on finding a fixed 20-char raw stem inside it.
   {
-    const before = process.stdout.columns;
-    const setCols = (n) => Object.defineProperty(process.stdout, "columns", { value: n, configurable: true, writable: true });
+    const columns = preserveColumns();
+    const setCols = (n) => columns.set(n);
     setCols(30);
     try {
       const world = driver.createWorld(PI, { width: 30 });
@@ -1187,8 +1197,7 @@ const loadFixture = (name) =>
       check("narrow mixed row leaves no stock thinking preview",
         !lines.some((l) => l.includes("▏THINKING")), lines.join("\n"));
     } finally {
-      if (before === undefined) delete process.stdout.columns;
-      else setCols(before);
+      columns.restore();
     }
   }
 
@@ -1246,6 +1255,173 @@ const loadFixture = (name) =>
       open.includes("FIRST THINK") && open.includes("SECOND THINK"), open);
   }
 
+  // R36. The driver pins Date.now to its world clock during every path:
+  // op timestamps drive user/custom messages, dumps ignore wall-clock drift,
+  // reload carries the clock, and tick/render failures surface instead of
+  // being swallowed into vacuous passes.
+  {
+    const T0 = 1700000000000;
+    const marker = Date.now;
+    const world = driver.createWorld(PI, { width: 100, clock: { value: T0 } });
+    await driver.restore(world, []);
+    await driver.runLive(world, [
+      { op: "user", text: "clock user", timestamp: T0 + 5000 },
+      { op: "custom", text: "clock card", timestamp: T0 + 6000 },
+      { op: "tick" },
+    ]);
+    const userEntry = world.entries.find((e) => e.message?.role === "user");
+    check("driver uses explicit user op timestamp",
+      userEntry?.message?.timestamp === T0 + 5000, JSON.stringify(userEntry?.message?.timestamp));
+    const customEntry = world.entries.find((e) => e.type === "custom_message");
+    check("driver uses explicit custom op timestamp",
+      customEntry?.message?.timestamp === T0 + 6000, JSON.stringify(customEntry?.message?.timestamp));
+    check("driver advances its clock from op timestamps",
+      world.clock.value === T0 + 6000, String(world.clock.value));
+    check("driver restores Date.now after live ops", Date.now === marker, "Date.now replaced");
+    const baseline = driver.dump(world).lines;
+    const savedNow = Date.now;
+    Date.now = () => T0 + 999999999;
+    let shifted;
+    try { shifted = driver.dump(world).lines; } finally { Date.now = savedNow; }
+    check("dump ignores wall-clock drift and uses the world clock",
+      JSON.stringify(baseline) === JSON.stringify(shifted), JSON.stringify({ baseline, shifted }));
+    check("dump restores Date.now", Date.now === savedNow, "Date.now replaced after dump");
+
+    await driver.reload(world);
+    check("reload preserves the world clock", world.clock.value === T0 + 6000, String(world.clock.value));
+
+    const originalMod = world.mod;
+    let tickError = "";
+    world.mod = { ...originalMod, collapseTick: () => { throw new Error("tick boom"); } };
+    try {
+      driver.tickOnce(world);
+    } catch (error) {
+      tickError = String(error?.message ?? error);
+    } finally {
+      world.mod = originalMod;
+    }
+    check("driver surfaces tick errors", tickError === "tick boom", tickError);
+    const originalRender = world.chat.children[0].render;
+    let renderError = "";
+    world.chat.children[0].render = () => { throw new Error("render boom"); };
+    try {
+      driver.dump(world);
+    } catch (error) {
+      renderError = String(error?.message ?? error);
+    } finally {
+      world.chat.children[0].render = originalRender;
+    }
+    check("driver surfaces render errors", renderError === "render boom", renderError);
+  }
+
+  // R37. Driver paths beyond plain live/restore: a mid-session thinking
+  // toggle, reload while a message/tool is still pending, and hidden
+  // (display:false) custom history entries.
+  {
+    const T0 = 1700000000000;
+    const toggleWorld = driver.createWorld(PI, { width: 100, clock: { value: T0 } });
+    await driver.restore(toggleWorld, []);
+    await driver.runLive(toggleWorld, [
+      { op: "user", text: "go", timestamp: T0 },
+      { op: "start", id: "tm1", timestamp: T0 + 100 },
+      { op: "thinking", id: "tm1", text: "THINK VISIBLE BODY" },
+      { op: "text", id: "tm1", text: "PROSE" },
+      { op: "tool", id: "tm1", toolId: "t1", name: "bash", args: { command: "echo one" } },
+      { op: "end", id: "tm1", stop: "toolUse" },
+      { op: "result", toolId: "t1", text: "one" },
+      { op: "turn" }, { op: "tick" }, { op: "tick" }, { op: "tick" },
+    ]);
+    const hidden = driver.dump(toggleWorld);
+    check("toggle fixture starts collapsed",
+      hidden.lines.some((l) => l.includes("1 thinking")) &&
+        !hidden.text.includes("THINK VISIBLE BODY"), hidden.lines.join("\n"));
+    await driver.runLive(toggleWorld, [{ op: "toggle" }]);
+    const visible = driver.dump(toggleWorld);
+    check("toggle reveals stock thinking and tools",
+      visible.text.includes("THINK VISIBLE BODY") &&
+        !visible.lines.some((l) => /^\s*▸\d+ bash\b/.test(l)), visible.lines.join("\n"));
+    await driver.runLive(toggleWorld, [{ op: "toggle" }]);
+    const hiddenAgain = driver.dump(toggleWorld);
+    check("toggle back restores the collapsed block",
+      hiddenAgain.lines.some((l) => l.includes("1 thinking")) &&
+        hiddenAgain.lines.some((l) => /^\s*▸1 bash\b/.test(l)) &&
+        !hiddenAgain.text.includes("THINK VISIBLE BODY"), hiddenAgain.lines.join("\n"));
+
+    const pendingWorld = driver.createWorld(PI, { width: 100, clock: { value: T0 } });
+    await driver.restore(pendingWorld, []);
+    await driver.runLive(pendingWorld, [
+      { op: "user", text: "go", timestamp: T0 },
+      { op: "start", id: "pm1", timestamp: T0 + 100 },
+      { op: "thinking", id: "pm1", text: "PENDING THINK" },
+      { op: "tool", id: "pm1", toolId: "r1", name: "bash", args: { command: "sleep 5" } },
+      { op: "tick" },
+      { op: "pending", id: "pm1" },
+      { op: "end", id: "pm1", stop: "pending" },
+      { op: "tick" },
+    ]);
+    const beforeReload = driver.dump(pendingWorld);
+    check("pending fixture renders its row and tool",
+      beforeReload.lines.some((l) => l.includes("PENDING THINK")) &&
+        beforeReload.lines.some((l) => l.includes("1 bash")),
+      beforeReload.lines.join("\n"));
+    await driver.runLive(pendingWorld, [{ op: "reload" }]);
+    const reloaded = driver.dump(pendingWorld);
+    check("reload while pending preserves the row and tool",
+      reloaded.lines.some((l) => l.includes("PENDING THINK")) &&
+        reloaded.lines.some((l) => l.includes("1 bash")) &&
+        !reloaded.text.includes("Thinking..."), reloaded.lines.join("\n"));
+    await driver.runLive(pendingWorld, [
+      { op: "result", toolId: "r1", text: "slept after reload" },
+      { op: "tick" }, { op: "tick" }, { op: "tick" },
+    ]);
+    const settled = driver.dump(pendingWorld);
+    check("pending tool can settle after reload",
+      settled.lines.some((l) => /^\s*▸1 bash\b/.test(l)) &&
+        !settled.lines.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)), settled.lines.join("\n"));
+    driver.openRun(pendingWorld, "r1");
+    const opened = driver.dump(pendingWorld);
+    check("reloaded tool keeps its command and opens",
+      opened.lines.some((l) => l.includes("sleep 5")) &&
+        opened.lines.some((l) => l.includes("▾1 bash")), opened.lines.join("\n"));
+
+    const mkHistoryTool = (id, command) => ({
+      type: "message", id: `e-${id}`,
+      message: {
+        role: "assistant", timestamp: T0, stopReason: "toolUse",
+        content: [{ type: "toolCall", id, name: "bash", arguments: { command } }],
+      },
+    });
+    const mkResult = (id, text) => ({
+      type: "message", id: `r-${id}`,
+      message: {
+        role: "toolResult", toolCallId: id, toolName: "bash",
+        content: [{ type: "text", text }], timestamp: T0 + 10,
+      },
+    });
+    const historyWithCustom = (display, text) => [
+      mkHistoryTool("h1", "echo one"), mkResult("h1", "one"),
+      { type: "custom_message", id: "c1", customType: "note", content: text, display, timestamp: T0 + 20 },
+      mkHistoryTool("h2", "echo two"), mkResult("h2", "two"),
+    ];
+    const hiddenCustom = driver.createWorld(PI, { width: 100, clock: { value: T0 } });
+    await driver.restore(hiddenCustom, historyWithCustom(false, "HIDDEN CUSTOM"));
+    const hiddenCustomLines = driver.dump(hiddenCustom).lines;
+    check("display:false custom history renders no row and keeps tools merged",
+      !hiddenCustomLines.join("\n").includes("HIDDEN CUSTOM") &&
+        hiddenCustomLines.filter((l) => /^\s*▸\d+ bash\b/.test(l)).length === 1 &&
+        hiddenCustomLines.some((l) => l.includes("2 bash")),
+      hiddenCustomLines.join("\n"));
+    const visibleCustom = driver.createWorld(PI, { width: 100, clock: { value: T0 } });
+    await driver.restore(visibleCustom, historyWithCustom(true, "VISIBLE CUSTOM"));
+    const visibleCustomLines = driver.dump(visibleCustom).lines;
+    check("visible custom history renders and splits history tools",
+      visibleCustomLines.join("\n").includes("VISIBLE CUSTOM") &&
+        visibleCustomLines.filter((l) => /^\s*▸\d+ bash\b/.test(l)).length === 2 &&
+        visibleCustomLines.filter((l) => /^\s*▸1 bash\b/.test(l)).length === 2,
+      visibleCustomLines.join("\n"));
+  }
+
+  restoreEnv();
   console.log(failures === 0 ? "PASS: collapse replay" : `FAILURES: ${failures}`);
   process.exitCode = failures === 0 ? 0 : 1;
-})().catch((e) => { console.error("FATAL", e); process.exitCode = 1; });
+})().catch((e) => { restoreEnv(); console.error("FATAL", e); process.exitCode = 1; });

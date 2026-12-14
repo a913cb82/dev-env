@@ -92,6 +92,20 @@ export type TimingSrc = "pi" | "history" | "fallback";
 export const traceEntries = new Map<string, TraceEntry>();
 export const traceRuns = new Map<number, string[]>();
 export const traceOwnerPoke = new Map<number, () => void>();
+// Tool ids removed by a branch-aware prune. A still-mounted component from
+// before a compaction/tree switch can be invalidated by a late timer or host
+// repaint; without this tombstone its renderCall would re-register the id
+// into whatever run is current (often becoming owner and hiding the real
+// live block). Kept ids are unblocked so branch switches can restore them.
+const prunedIds = new Set<string>();
+const PRUNED_ID_LIMIT = 2048;
+function tombstonePrunedId(id: string): void {
+  prunedIds.add(id);
+  if (prunedIds.size > PRUNED_ID_LIMIT) {
+    const oldest = prunedIds.values().next().value;
+    if (oldest !== undefined) prunedIds.delete(oldest);
+  }
+}
 /** Execution windows recovered from persisted history (see toolTimings in
  *  logic): keyed by toolCallId, filled at session_start. Entries adopt
  *  them below Pi's live stamps but above wall-clock fallbacks. */
@@ -264,6 +278,7 @@ export function resetTraceState(): void {
   traceEntries.clear();
   traceRuns.clear();
   traceOwnerPoke.clear();
+  prunedIds.clear();
   historyTimings.clear();
   plannedRunById.clear();
   runOpen.clear();
@@ -437,6 +452,8 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   const oldToNew = new Map<number, number[]>();
   const oldOpen = new Set(runOpen);
   const oldPokes = new Map(traceOwnerPoke);
+  const oldOwners = new Map<number, string | undefined>();
+  for (const [runId, ids] of traceRuns) oldOwners.set(runId, ids[0]);
   traceRuns.clear();
   traceOwnerPoke.clear();
   runTurnSeq.clear();
@@ -517,13 +534,19 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
   // Carry owner invalidate handles across the re-plan before the remap hook
   // runs: the hook pokes moved live thinking revisions, and an empty map made
   // those pokes silent until some unrelated interaction triggered a frame.
+  // Only the run whose owner id is the same tool component inherits a poke:
+  // copying a dead owner's handle to another target would invalidate a
+  // component that is no longer in the transcript (and could resurrect a
+  // pruned row during compaction).
+  const oldPokeByOwner = new Map<string, () => void>();
   for (const [oldId, poke] of oldPokes) {
-    const targets = oldToNew.get(oldId);
-    if (targets) {
-      for (const newId of targets) if (traceRuns.has(newId)) traceOwnerPoke.set(newId, poke);
-    } else if (traceRuns.has(oldId)) {
-      traceOwnerPoke.set(oldId, poke);
-    }
+    const ownerId = oldOwners.get(oldId);
+    if (ownerId !== undefined && byId.has(ownerId)) oldPokeByOwner.set(ownerId, poke);
+  }
+  for (const [newId, ids] of traceRuns) {
+    const ownerId = ids[0];
+    const poke = ownerId !== undefined ? oldPokeByOwner.get(ownerId) : undefined;
+    if (poke) traceOwnerPoke.set(newId, poke);
   }
   try {
     runRemapHook?.(oldToNew);
@@ -538,11 +561,15 @@ export function applyPlannedRuns(groups: string[][], keepLivePointer = false): v
  *  thinking text for the life of the process. Entries still on screen are
  *  always part of the branch and survive. Returns how many were dropped. */
 export function pruneTrace(keepIds: ReadonlySet<string>): number {
+  for (const id of keepIds) prunedIds.delete(id);
+  const oldOwners = new Map<number, string | undefined>();
+  for (const [runId, ids] of traceRuns) oldOwners.set(runId, ids[0]);
   let removed = 0;
   for (const id of [...traceEntries.keys()]) {
     if (keepIds.has(id)) continue;
     clearEntryTimers(traceEntries.get(id));
     traceEntries.delete(id);
+    tombstonePrunedId(id);
     removed++;
   }
   // Rebuild run -> ids from the survivors. A run with no surviving row is
@@ -561,7 +588,13 @@ export function pruneTrace(keepIds: ReadonlySet<string>): number {
     // owner's cached frame must notice the new count/owner.
     bumpRun(runId);
   }
-  for (const runId of [...traceOwnerPoke.keys()]) if (!runs.has(runId)) traceOwnerPoke.delete(runId);
+  for (const runId of [...traceOwnerPoke.keys()]) {
+    const newOwner = runs.get(runId)?.[0];
+    // Also drop a surviving run's poke when its owner row was pruned: the
+    // cached invalidate belongs to a component removed by the rebuild (or
+    // worse, to a pruned row still holding a host reference).
+    if (newOwner === undefined || newOwner !== oldOwners.get(runId)) traceOwnerPoke.delete(runId);
+  }
   for (const runId of [...runOpen]) if (!runs.has(runId)) runOpen.delete(runId);
   for (const runId of [...runTurnSeq.keys()]) if (!runs.has(runId)) runTurnSeq.delete(runId);
   for (const runId of [...runRevisions.keys()]) if (!runs.has(runId)) runRevisions.delete(runId);
@@ -592,6 +625,7 @@ export function tracePokeOwner(runId: number): void {
  *  contact always counts as a change. */
 export function traceUpsert(toolName: string, toolCallId: unknown, original: any): TraceEntry | undefined {
   if (typeof toolCallId !== "string" || !toolCallId) return undefined;
+  if (prunedIds.has(toolCallId)) return undefined;
   let entry = traceEntries.get(toolCallId);
   if (!entry) {
     entry = {

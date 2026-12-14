@@ -131,7 +131,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 111;
+const COLLAPSE_REVISION = 112;
 
 
 const WRAP_SLOT = "__collapseWrapTool";
@@ -273,6 +273,12 @@ function prepareHistoryRebuild(
   const entries = sessionContextEntries(sm);
   const groups = planToolRuns(entries, ownTool);
   const timings = toolTimings(entries);
+  // The rebuild about to replace the chat drops every mounted tool cell.
+  // Drop their visibility-toggle pokes too: poking a removed cell after
+  // compaction re-renders it out of tree and can let a pruned id reclaim the
+  // live run (the summary then sits above an empty collapsed block). Rows
+  // mounted by the rebuild register fresh pokes as they render.
+  clearCollapsePokes();
   pruneTrace(branchToolIds(entries));
   noteHistoryTimings(timings);
   cleanupLiveHosts(pi);

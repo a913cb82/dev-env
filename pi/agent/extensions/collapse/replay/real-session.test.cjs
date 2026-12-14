@@ -21,6 +21,10 @@ const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
 
+const plainText = (line) => String(line)
+  .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+  .replace(/\x1b\[[0-9;]*m/g, "");
+
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) console.log(`ok - ${name}`);
@@ -100,6 +104,11 @@ function check(name, cond, extra) {
   check("walker widget factory returns a component",
     !!walker && typeof walker.render === "function",
     String(walker?.message ?? walker));
+  let walkerLines;
+  try { walkerLines = walker?.render?.(80); } catch (e) { walkerLines = e; }
+  check("installed walker widget renders without throwing",
+    Array.isArray(walkerLines) && walkerLines.length === 0,
+    JSON.stringify(walkerLines?.message ?? walkerLines));
   check("probe observed session_start", probe.some((e) => e.type === "session_start"), JSON.stringify(probe));
 
   // A real Pi assistant response, shaped like pi-ai's stream events.
@@ -187,6 +196,69 @@ function check(name, cond, extra) {
     toolResultPair.some((e) => e.role === "toolResult" && e.type === "message_start") &&
     toolResultPair.some((e) => e.role === "toolResult" && e.type === "message_end"),
     JSON.stringify(toolResultPair));
+
+  // The registered bash tool must render through the collapse view, not the
+  // stock cell: closed run header first, then open rows with the command.
+  const renderTheme = {
+    fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t, italic: (t) => t, style: (t) => t,
+  };
+  const bashDef = session.extensionRunner.getToolDefinition("bash");
+  check("real Pi registers the extension bash tool",
+    !!bashDef && bashDef.renderShell === "self" && typeof bashDef.renderCall === "function",
+    JSON.stringify({ shell: bashDef?.renderShell, renderCall: typeof bashDef?.renderCall }));
+  if (bashDef?.renderCall) {
+    const ctx = {
+      args: { command: "printf real-tool" }, toolCallId: "real-tool-1",
+      invalidate() {}, lastComponent: undefined, state: {}, cwd,
+      executionStarted: true, argsComplete: true, isPartial: false,
+      expanded: false, showImages: true, isError: false,
+    };
+    const comp = bashDef.renderCall(ctx.args, renderTheme, ctx);
+    const closed = comp.render(100).map(plainText);
+    check("installed bash renders one collapsed run header",
+      closed.length === 1 && /\b1 bash\b/.test(closed[0]) && !closed[0].includes("$ "),
+      JSON.stringify(closed));
+    comp.children?.[0]?.onMouse?.({ type: "click", button: "left" });
+    const opened = comp.render(100).map(plainText);
+    check("opened ran row shows the command and collapse footer",
+      opened.some((l) => l.includes("printf real-tool")) && opened.some((l) => l.includes("Collapse")),
+      JSON.stringify(opened));
+  }
+
+  // The installed walker must walk the real captured TUI and detach a hidden
+  // thinking row whose tool is in the real branch.
+  {
+    const thinkingMsg = {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [
+        { type: "thinking", thinking: "real walker thinking" },
+        { type: "toolCall", id: "real-tool-1", name: "bash", arguments: { command: "printf real-tool" } },
+      ],
+    };
+    const row = {
+      lastMessage: thinkingMsg,
+      hiddenThinkingLabel: "Thinking...",
+      updateContent() {},
+      setHiddenThinkingLabel(v) { this.hiddenThinkingLabel = v; },
+    };
+    const chat = {
+      children: [row],
+      removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    };
+    const tui = { children: [chat], requestRender() {} };
+    const walkerComp = widgetFactory?.factory?.(tui);
+    check("walker factory captures the real TUI", !!walkerComp && typeof walkerComp.render === "function",
+      String(walkerComp?.message ?? walkerComp));
+    let notified = "";
+    const command = session.extensionRunner.getCommand("collapse");
+    check("real Pi exposes the collapse command handler", typeof command?.handler === "function", typeof command?.handler);
+    await command?.handler?.("", { ui: { notify: (m) => { notified += m; } }, hasUI: true });
+    check("installed walker detaches the hidden thinking row",
+      !chat.children.includes(row), `${chat.children.length} left; ${notified.slice(0, 120)}`);
+    check("collapse command reports hidden rows",
+      notified.includes("hidden:") && notified.includes("collapse r"), notified.slice(0, 200));
+  }
 
   await session.reload();
   check("real reload re-runs session_start with reason reload",

@@ -65,6 +65,11 @@ function check(name, cond, extra) {
   check("thinking is not visible text", logic.isVisibleTextBlock({ type: "thinking", thinking: "x" }) === false, "");
   check("missing text is not visible", logic.isVisibleTextBlock({ type: "text" }) === false, "");
 
+  // isVisibleMessage: system hidden, custom only when display !== false.
+  check("visible message defaults true", logic.isVisibleMessage("assistant") === true && logic.isVisibleMessage("user") === true, "");
+  check("system messages are invisible", logic.isVisibleMessage("system") === false, "");
+  check("custom display flag decides", logic.isVisibleMessage("custom", false) === false && logic.isVisibleMessage("custom", true) === true && logic.isVisibleMessage("custom", undefined) === true, "");
+
   // splitDirBase
   check(
     "split abs",
@@ -94,6 +99,10 @@ function check(name, cond, extra) {
   check("range limit only", logic.formatLineRange(null, 20) === ":1-20", logic.formatLineRange(null, 20));
   check("range single line", logic.formatLineRange(1, 1) === ":1-1", logic.formatLineRange(1, 1));
   check("range zero limit is one line", logic.formatLineRange(10, 0) === ":10-10", logic.formatLineRange(10, 0));
+  check("range floors fractional numbers", logic.formatLineRange(10.9, 2.8) === ":10-11", logic.formatLineRange(10.9, 2.8));
+  check("range clamps negatives to line one", logic.formatLineRange(-5, -2) === ":1-1", logic.formatLineRange(-5, -2));
+  check("range accepts numeric strings", logic.formatLineRange("5", "3") === ":5-7", logic.formatLineRange("5", "3"));
+  check("range ignores non-finite values", logic.formatLineRange(NaN, Infinity) === "", logic.formatLineRange(NaN, Infinity));
 
   // collapseWhitespace
   check("collapse basic", logic.collapseWhitespace("a\nb\tc  d") === "a b c d", JSON.stringify(logic.collapseWhitespace("a\nb\tc  d")));
@@ -105,6 +114,20 @@ function check(name, cond, extra) {
   check("middle exact", logic.truncateMiddle("hello", 5) === "hello", logic.truncateMiddle("hello", 5));
   check("middle cut", logic.truncateMiddle("abcdefghij", 7) === "abc…hij", logic.truncateMiddle("abcdefghij", 7));
   check("middle tiny", logic.truncateMiddle("abcdef", 3) === "a…f", logic.truncateMiddle("abcdef", 3));
+
+  // wheelFrameAt: absolute 80ms grid shared with Pi Loader's frames.
+  check("wheel cadence is 80ms", logic.WHEEL_MS === 80 && logic.WHEEL_FRAMES.length === 10, `${logic.WHEEL_MS}/${logic.WHEEL_FRAMES.length}`);
+  check("wheel defaults to frame zero at epoch", logic.wheelFrameAt(0) === 0 && logic.wheelFrameAt(79) === 0, `${logic.wheelFrameAt(0)} ${logic.wheelFrameAt(79)}`);
+  check("wheel advances on the 80ms boundary", logic.wheelFrameAt(80) === 1 && logic.wheelFrameAt(799) === 9, `${logic.wheelFrameAt(80)} ${logic.wheelFrameAt(799)}`);
+  check("wheel wraps every 800ms", logic.wheelFrameAt(800) === 0 && logic.wheelFrameAt(880) === 1, `${logic.wheelFrameAt(800)} ${logic.wheelFrameAt(880)}`);
+  check("wheel guards negative and non-finite times", logic.wheelFrameAt(-1) === 0 && logic.wheelFrameAt(NaN) === 0 && logic.wheelFrameAt(Infinity) === 0, "");
+  const frozenNow = Date.now;
+  try {
+    Date.now = () => 240; // frame 3
+    check("wheel default argument reads Date.now", logic.wheelFrameAt() === 3, String(logic.wheelFrameAt()));
+  } finally {
+    Date.now = frozenNow;
+  }
 
 
   // thinkingPreview
@@ -142,14 +165,23 @@ function check(name, cond, extra) {
     // find the text and stay exact.
     const late = " ".repeat(2000) + "the actual words ".repeat(400);
     check("whitespace head still finds the text", logic.thinkingPreview(late, 64) === exact(late, 64), JSON.stringify(logic.thinkingPreview(late, 64)));
-    // A 5MB block: the exact path collapses all of it (~40ms); bounded is O(1).
+    // A 5MB block: the bounded path slices only the head/tail windows. A
+    // budget probe counts slices instead of timing a wall clock: the exact
+    // full-collapse path would touch the whole block (thousands of slices),
+    // while the bounded path needs a handful regardless of machine speed.
     const huge = "thinking words here ".repeat(260000);
-    // Warm once (JIT), then measure: CI load spikes the first run.
-    logic.thinkingLabelForWidth(huge, 120, 1);
-    const t0 = Date.now();
-    const label = logic.thinkingLabelForWidth(huge, 120, 1);
-    const ms = Date.now() - t0;
-    check("5MB thinking label is bounded", ms < 100 && label.length > 0, `${ms}ms`);
+    let thinkingSlices = 0;
+    const thinkingProbe = {
+      length: huge.length,
+      slice(start, end) {
+        thinkingSlices++;
+        return huge.slice(start, end);
+      },
+    };
+    const label = logic.thinkingLabelForWidth(thinkingProbe, 120, 1);
+    check("5MB thinking label only slices the windows",
+      label.length > 0 && thinkingSlices > 0 && thinkingSlices <= 8,
+      `slices=${thinkingSlices}`);
     const count = logic.formatCharCount(huge.length);
     const preview = exact(huge, Math.max(8, logic.labelBudget(120, 1) - count.length - 1));
     check("5MB label matches the exact preview", label.includes(preview), JSON.stringify(label.slice(0, 40)));
@@ -159,22 +191,56 @@ function check(name, cond, extra) {
   // nor a megabyte argument may cost the megabyte per repaint.
   {
     const huge = "cd /a && echo hi; ".repeat(60000);
-    logic.summarizeBashCommand(huge);
-    const t0 = Date.now();
-    const summary = logic.summarizeBashCommand(huge);
-    const ms = Date.now() - t0;
-    check("huge command summary is bounded", ms < 100, `${ms}ms`);
+    let commandSlices = 0;
+    const commandProbe = {
+      length: huge.length,
+      slice(start, end) {
+        commandSlices++;
+        return huge.slice(start, end);
+      },
+    };
+    const summary = logic.summarizeBashCommand(commandProbe);
+    check("huge command summary slices only the fixed window",
+      commandSlices > 0 && commandSlices <= 2 && summary.length <= 4096,
+      `slices=${commandSlices} len=${summary.length}`);
     check("huge command summary keeps the head", summary.startsWith("cd /a && echo hi;"), JSON.stringify(summary.slice(0, 20)));
     check("small command summary is unchanged", logic.summarizeBashCommand("  a\n b  ") === "a b", JSON.stringify(logic.summarizeBashCommand("  a\n b  ")));
 
-    const bigArgs = { path: "/a/b", content: "x".repeat(1024 * 1024) };
-    logic.fallbackArgsText(bigArgs, false, 80);
-    const t1 = Date.now();
-    const args = logic.fallbackArgsText(bigArgs, false, 80);
-    const ms2 = Date.now() - t1;
-    check("huge argument summary is bounded", ms2 < 100, `${ms2}ms`);
-    check("huge argument summary is still readable", args.startsWith('path="/a/b" content="') && args.length <= 80, JSON.stringify(args));
+    // A split surrogate at the window edge must not leave half a glyph.
+    const edge = "a".repeat(4095) + "\uD83D\uDE00" + "b".repeat(100);
+    const edgeSummary = logic.summarizeBashCommand(edge);
+    check("summary window never splits a surrogate pair",
+      !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(edgeSummary) && edgeSummary.length === 4095,
+      `len=${edgeSummary.length}`);
+
+    let stringifyCalls = 0;
+    const argsProbe = { path: "/a/b", content: "x".repeat(1024 * 1024) };
+    Object.defineProperty(argsProbe, "toJSON", {
+      enumerable: false,
+      value() {
+        stringifyCalls++;
+        throw new Error("large args must not be JSON.stringify'd");
+      },
+    });
+    const args = logic.fallbackArgsText(argsProbe, false, 80);
+    check("huge argument summary avoids stringify and is bounded",
+      stringifyCalls === 0 && args.startsWith('path="/a/b" content="') && args.length <= 80,
+      `stringify=${stringifyCalls} ${JSON.stringify(args)}`);
     check("small argument summary is unchanged", logic.fallbackArgsText({ a: 1, b: "x" }, false, 80) === 'a=1 b="x"', JSON.stringify(logic.fallbackArgsText({ a: 1, b: "x" }, false, 80)));
+
+    // Bounded tree walk: a huge sparse-ish array must not be visited node by
+    // node. Count property reads on a proxy instead of asserting elapsed ms.
+    let arrayReads = 0;
+    const bigList = new Proxy(new Array(10000).fill(0), {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^(?:0|[1-9]\d*)$/.test(prop)) arrayReads++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const bigArrayText = logic.fallbackArgsText({ list: bigList }, false, 80);
+    check("huge array summary visits bounded nodes",
+      bigArrayText.length <= 80 && arrayReads > 0 && arrayReads <= 512,
+      `reads=${arrayReads} len=${bigArrayText.length}`);
   }
 
   // summarizeBashCommand (no fixed cap: the row truncates to width)
@@ -271,6 +337,23 @@ function check(name, cond, extra) {
     logic.extractThinkingText({ role: "user", content: [{ type: "thinking", thinking: "a" }] }) === undefined,
     "should be undefined",
   );
+  {
+    const runs = logic.extractThinkingRuns({
+      content: [
+        { type: "thinking", thinking: "a" },
+        { type: "thinking", thinking: "b" },
+        { type: "text", text: "prose" },
+        { type: "thinking", thinking: "  " },
+        { type: "thinking", thinking: "c" },
+        { type: "toolCall", id: "x" },
+        { type: "thinking", thinking: "d" },
+      ],
+    });
+    check("thinking runs coalesce adjacent blocks and split on content",
+      JSON.stringify(runs) === JSON.stringify(["a\n\nb", "c", "d"]), JSON.stringify(runs));
+    check("thinking runs tolerate missing content",
+      logic.extractThinkingRuns({}).length === 0 && logic.extractThinkingRuns(null).length === 0 && logic.extractThinkingRuns({ content: "x" }).length === 0, "");
+  }
   // Content scanners: adjacent thinking blocks are one Pi run; a text or
   // tool block separates runs, and blank-only runs never count.
   {
@@ -325,6 +408,12 @@ function check(name, cond, extra) {
     logic.padLabel("abcdefghij", "12", 8) === "a… 12",
     JSON.stringify(logic.padLabel("abcdefghij", "12", 8)),
   );
+  check("pad zero width and non-finite width yield empty",
+    logic.padLabel("ab", "12", 0) === "" && logic.padLabel("ab", "12", NaN) === "",
+    JSON.stringify([logic.padLabel("ab", "12", 0), logic.padLabel("ab", "12", NaN)]));
+  check("budget guards invalid widths",
+    logic.labelBudget(NaN) === 77 && logic.labelBudget(-20) === 77 && logic.labelBudget("100") === 77 && logic.labelBudget(Infinity) === 77,
+    [NaN, -20, "100", Infinity].map((w) => logic.labelBudget(w)).join(","));
 
   // searchParts / lsParts
   check(
@@ -726,6 +815,10 @@ function check(name, cond, extra) {
     check("duration minutes", d(336000) === "5m36s", d(336000));
     check("duration hours", d(3720000) === "1h2m", d(3720000));
     check("duration zero", d(0) === "0s", d(0));
+    check("duration sub-second floors to 0s", d(999) === "0s" && d(59999) === "59s", `${d(999)} ${d(59999)}`);
+    check("duration minute boundary", d(60000) === "1m0s" && d(3599000) === "59m59s", `${d(60000)} ${d(3599000)}`);
+    check("duration hour formatting", d(3600000) === "1h0m" && d(7380000) === "2h3m", `${d(3600000)} ${d(7380000)}`);
+    check("duration rejects negative and non-finite", d(-1) === "" && d(NaN) === "" && d(Infinity) === "", "");
   }
 
   if (failures > 0) {

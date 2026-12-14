@@ -368,46 +368,65 @@ async function main() {
   const list = probes(sliceTurns(allMessages, orderTurns));
 
   const PI = await driver.loadPi();
-  const worlds = {};
+  let failures = 0;
+  const fail = (name, details) => { failures++; console.log(`FAIL - ${name}\n${details}\n`); };
+  const ok = (name) => console.log(`ok - ${name}`);
+  const steady = (lines) => lines.map((line) => line.replace(
+    new RegExp(`[${WHEEL}]`, "g"), "⠿",
+  ));
+  const dumps = {};
+  const openDumps = {};
+  const openEveryRun = (world) => {
+    for (const runId of runsOf(world)) {
+      const owner = ownerToolOf(world, runId);
+      if (owner) driver.openRun(world, owner);
+    }
+  };
+  const capture = (name, world) => {
+    dumps[name] = driver.dump(world).lines;
+    if (process.env.PARITY_DUMP) {
+      require("node:fs").writeFileSync(`${process.env.PARITY_DUMP}.${name}.txt`, dumps[name].join("\n"));
+    }
+    // Open directly on the same world: the old copy-and-restore loop compared
+    // restore-vs-restore and never exercised the live open path. Snapshot the
+    // collapsed dump first, then mutate this world; the next world creation
+    // resets the shared module state, so this world cannot be reused later.
+    openEveryRun(world);
+    openDumps[name] = driver.dump(world).lines;
+    if (process.env.PARITY_DUMP) {
+      require("node:fs").writeFileSync(
+        `${process.env.PARITY_DUMP}.opened.${name}.txt`,
+        openDumps[name].join("\n"),
+      );
+    }
+  };
 
   // live
+  let liveEntries;
   {
     const world = driver.createWorld(PI, {
       width,
-      clock: { value: messages[0]?.timestamp ?? Date.now() },
+      clock: { value: messages[0]?.timestamp ?? 1700000000000 },
     });
     await driver.restore(world, []);
     await driver.runLive(world, ops);
-    worlds.live = world;
+    liveEntries = [...world.entries];
+    capture("live", world);
   }
   // quit -> resume (start, then mount)
   {
     const world = driver.createWorld(PI, { width });
-    await driver.restore(world, worlds.live.entries);
-    worlds.resume = world;
+    await driver.restore(world, liveEntries);
+    capture("resume", world);
   }
   // /reload on an existing session: shutdown the old runner, load a fresh
   // extension module, mount the rebuilt chat, then session_start(reason
   // reload). A reused module would hide fresh-instance state bugs.
   {
     const world = driver.createWorld(PI, { width });
-    await driver.restore(world, worlds.live.entries);
+    await driver.restore(world, liveEntries);
     await driver.reload(world);
-    worlds.reload = world;
-  }
-
-  let failures = 0;
-  const fail = (name, details) => { failures++; console.log(`FAIL - ${name}\n${details}\n`); };
-  const ok = (name) => console.log(`ok - ${name}`);
-
-  if (process.env.PARITY_DUMP) {
-    for (const [name, world] of Object.entries(worlds)) {
-      require("node:fs").writeFileSync(`${process.env.PARITY_DUMP}.${name}.txt`, driver.dump(world).lines.join("\n"));
-    }
-  }
-  const dumps = {};
-  for (const [name, world] of Object.entries(worlds)) {
-    dumps[name] = driver.dump(world).lines;
+    capture("reload", world);
   }
 
   // A recognized marker is itself a precondition: the old `>` check passed
@@ -419,9 +438,6 @@ async function main() {
   // (3) all three paths identical, collapsed. The wheel is an animation
   // frame, not layout: normalize it before comparing, or a live row makes
   // the screenshot differ only by how many milliseconds elapsed.
-  const steady = (lines) => lines.map((line) => line.replace(
-    new RegExp(`[${WHEEL}]`, "g"), "⠿",
-  ));
   for (const other of ["resume", "reload"]) {
     const a = steady(dumps.live).join("\n"), b = steady(dumps[other]).join("\n");
     const name = `collapsed: live == ${other}`;
@@ -429,36 +445,8 @@ async function main() {
     else fail(name, firstDiff(steady(dumps.live), steady(dumps[other])));
   }
 
-  // (3b) all three identical with every run opened. Opening a row can
-  // stamp a fallback end for a result observed late; pin the wall clock so
-  // the comparison is about layout/ownership, not how long this process
-  // has been running.
-  const openDumps = {};
-  const openNow = Date.now();
-  const realNow = Date.now;
-  Date.now = () => openNow;
-  try {
-    for (const [name, world] of Object.entries(worlds)) {
-      const copy = driver.createWorld(PI, { width });
-      await driver.restore(copy, world.entries);
-      const runs = runsOf(copy);
-      for (const runId of runs) {
-        try {
-          const owner = ownerToolOf(copy, runId);
-          if (owner) driver.openRun(copy, owner);
-        } catch { /* structure miss, compared instead */ }
-      }
-      openDumps[name] = driver.dump(copy).lines;
-      if (process.env.PARITY_DUMP) {
-        require("node:fs").writeFileSync(
-          `${process.env.PARITY_DUMP}.opened.${name}.txt`,
-          openDumps[name].join("\n"),
-        );
-      }
-    }
-  } finally {
-    Date.now = realNow;
-  }
+  // (3b) all three identical with every run opened. The driver pins the
+  // world clock, so fallback stamps during open are deterministic too.
   for (const other of ["resume", "reload"]) {
     const name = `opened: live == ${other}`;
     if (steady(openDumps.live).join("\n") === steady(openDumps[other]).join("\n")) ok(name);
@@ -468,7 +456,7 @@ async function main() {
   // (1) hidden vs visible ordering, collapsed and opened.
   {
     const world = driver.createWorld(PI, { width, hideThinkingBlock: false });
-    await driver.restore(world, worlds.live.entries);
+    await driver.restore(world, liveEntries);
     const visible = driver.dump(world).lines;
     // The collapsed hidden view shows only headers and counts, so it cannot
     // be ordered by content: compare the flattened views.
