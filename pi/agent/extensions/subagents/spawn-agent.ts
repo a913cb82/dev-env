@@ -14,6 +14,7 @@ import {
 	clearRecordPid,
 	clearReloadInterrupted,
 	descendantsOf,
+	drainPendingMessages,
 	getCachedRecords,
 	isInterrupting,
 	isProcessAlive,
@@ -1329,11 +1330,24 @@ async function runSubagentProcess(
 			// ("starting"-accepted) message and the swallowed rejection hides
 			// it. The child just answered get_state, so it is alive; a direct
 			// send cannot lose to settlement that has not happened yet.
+			// Messages parked while the run was queued drain here, behind the
+			// initial task prompt. Doing this in the child's session_start would
+			// start a custom turn first, then the initial prompt would fail with
+			// "Agent is already processing".
+			let parkedMessages: Array<{ text: string; mode: SubagentMessageMode }> = [];
+			try {
+				parkedMessages = (await drainPendingMessages(context.agentDir, record.runId)).map((message) => ({
+					text: message.text,
+					mode: message.mode,
+				}));
+			} catch {
+				// A queue read failure must not block launch.
+			}
 			const promptPromise = send({ type: "prompt", message: input.task }, { signal: runSignal, deadline: startupDeadline });
 			const startup = startingChildren.get(record.runId);
 			liveChildren.set(record.runId, liveChild);
 			startingChildren.delete(record.runId);
-			for (const { text, mode } of startup?.messages ?? []) {
+			for (const { text, mode } of [...parkedMessages, ...(startup?.messages ?? [])]) {
 				void send({ type: "prompt", message: text, streamingBehavior: mode }, { signal: runSignal }).catch(() => {});
 			}
 			await promptPromise;

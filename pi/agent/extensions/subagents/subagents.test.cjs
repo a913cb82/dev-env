@@ -1349,6 +1349,48 @@ function check(name, cond, extra) {
 		await sendParkFrame(intFrame("int-probe-2", "start now"));
 		check("idle interrupt starts the turn", await until(() => parkSends.slice(intIdleBase).some((s) => String(s.message.content).includes("start now") && s.options && s.options.triggerTurn === true)), JSON.stringify(parkSends.length));
 		check("idle interrupt never aborts", intRecvAborts.length === 1, JSON.stringify(intRecvAborts.length));
+		// Inbound mesh text arriving while a subagent is still booting waits for
+		// the initial agent_start so it cannot start a turn before the task prompt.
+		const startupDir = path.join(sandbox, "startup-mesh-agent");
+		fs.mkdirSync(startupDir, { recursive: true });
+		const savedStartupRun = process.env.PI_SUBAGENT_RUN_ID;
+		const savedStartupRoot = process.env.PI_SUBAGENT_ROOT_ID;
+		const savedStartupDepth = process.env.PI_SUBAGENT_DEPTH;
+		const savedStartupAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_SUBAGENT_RUN_ID = "startup-me";
+		process.env.PI_SUBAGENT_ROOT_ID = "startup-root";
+		process.env.PI_SUBAGENT_DEPTH = "1";
+		process.env.PI_CODING_AGENT_DIR = startupDir;
+		registry.saveRecord(startupDir, meshMk("startup-me", "startup-root", { rootRunId: "startup-root", name: "startup-me", status: "starting" }));
+		registry.saveRecord(startupDir, meshMk("startup-sender", "startup-root", { rootRunId: "startup-root", name: "startup-sender", status: "running" }));
+		const startupSends = [];
+		const startupHandlers = new Map();
+		subagentsExtension({ ...checkPi, on: (event, handler) => startupHandlers.set(event, handler), registerTool: () => {}, sendMessage: async (message, options) => { startupSends.push({ message, options }); } });
+		await startupHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "startup-me" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false, isIdle: () => true });
+		const startupSockPath = mesh.meshSocketPath(mesh.meshSocketDir(startupDir), "startup-me");
+		await until(() => fs.existsSync(startupSockPath));
+		const startupFrame = `${JSON.stringify({ v: 1, type: "steer", from: "startup-sender", to: "startup-me", id: "startup-probe-1", seq: 1, payload: { text: "startup hello" } })}\n`;
+		await new Promise((resolveStartup, rejectStartup) => {
+			const sock = net.createConnection(startupSockPath);
+			sock.on("error", rejectStartup);
+			sock.on("data", () => { sock.end(); resolveStartup(true); });
+			sock.on("connect", () => { sock.write(startupFrame); });
+		});
+		await tick(); await tick();
+		check("mesh text before first agent_start waits", startupSends.length === 0, JSON.stringify(startupSends));
+		startupHandlers.get("agent_start")({}, { signal: new AbortController().signal, abort: () => {} });
+		check("startup mesh text flushes at agent_start", await until(() => startupSends.some((s) => String(s.message.content).includes("startup hello"))), JSON.stringify(startupSends));
+		const startupSend = startupSends.find((s) => String(s.message.content).includes("startup hello"));
+		check("startup mesh steer flushes as steer", startupSend?.options?.deliverAs === "steer" && startupSend?.options?.triggerTurn === true, JSON.stringify(startupSend?.options));
+		await startupHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
+		if (savedStartupRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+		else process.env.PI_SUBAGENT_RUN_ID = savedStartupRun;
+		if (savedStartupRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;
+		else process.env.PI_SUBAGENT_ROOT_ID = savedStartupRoot;
+		if (savedStartupDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+		else process.env.PI_SUBAGENT_DEPTH = savedStartupDepth;
+		if (savedStartupAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedStartupAgentDir;
 		// Failed binds leave a parent-visible marker, back off across tool
 		// executes (attempts observable in the marker), and clear on recovery.
 		const offlineDir = path.join(sandbox, "offline-agent");
@@ -1457,7 +1499,10 @@ function check(name, cond, extra) {
 		}
 		await registry.queuePendingMessage(meshAgentDir, "mesh-queued", { from: "mesh-parent", mode: "followUp", text: "wake up" });
 		await startMeshInstance("queued", "mesh-queued");
-		check("pending drains on session start", await until(() => meshSends.queued.some((s) => String(s.message.content).includes("wake up"))), JSON.stringify(meshSends.queued));
+		await until(() => fs.existsSync(mesh.meshSocketPath(mesh.meshSocketDir(meshAgentDir), "mesh-queued")));
+		await tick(); await tick();
+		check("session start leaves parked messages for launch", !meshSends.queued.some((s) => String(s.message.content).includes("wake up")), JSON.stringify(meshSends.queued));
+		check("pending sidecar survives session start", (await registry.drainPendingMessages(meshAgentDir, "mesh-queued")).some((m) => m.text === "wake up"));
 		// A settle notification wakes the direct parent (result owner).
 		await startMeshInstance("child", "mesh-child");
 		meshSends.child.length = 0;
@@ -2588,6 +2633,45 @@ function check(name, cond, extra) {
 	await tick();
 	check("cancel frees the queued resume waiter", !spawn.gate.isFull(1));
 	await spawn.terminateOwnedSubagents([contRec.runId]);
+
+	// Parked messages for a queued run drain at launch, not in the child's
+	// session_start (which would start a custom turn before the initial task
+	// prompt and make that prompt fail with "Agent is already processing").
+	const parkedGate = newGateDir("queued-park");
+	const parkedAgentDir = path.join(sandbox, "parked-child-agent");
+	fs.mkdirSync(parkedAgentDir, { recursive: true });
+	const parkedCtx = { ...baseCtx(), agentDir: parkedAgentDir, settings: { maxDepth: 2, maxConcurrency: 1 } };
+	const parkedSlot = await spawn.gate.acquire(1);
+	let parkedRec;
+	await withEnv({ FAKE_GATE_DIR: parkedGate }, async () => {
+		try {
+			parkedRec = await spawn.startSubagent({ task: "parked task", name: "parked-child" }, parkedCtx);
+			check("slot holder queues the run", parkedRec.status === "queued", parkedRec.status);
+			await registry.queuePendingMessage(parkedAgentDir, parkedRec.runId, { from: "root", mode: "steer", text: "parked steer" });
+			await registry.queuePendingMessage(parkedAgentDir, parkedRec.runId, { from: "root", mode: "followUp", text: "parked followUp" });
+			parkedSlot();
+			await waitGate(parkedGate, parkedRec.runId, 1);
+			check("queued run receives parked messages at launch", await until(() => {
+				const trace = gateTrace(parkedGate, parkedRec.runId);
+				return trace.some((entry) => entry.message === "parked steer") && trace.some((entry) => entry.message === "parked followUp");
+			}, 2000), JSON.stringify(gateTrace(parkedGate, parkedRec.runId)));
+			const trace = gateTrace(parkedGate, parkedRec.runId);
+			const prompts = trace.filter((entry) => entry.type === "prompt");
+			check("initial task remains the first prompt", prompts[0]?.message === "parked task" && prompts[0]?.streamingBehavior === undefined, JSON.stringify(prompts));
+			const parkedSteer = trace.find((entry) => entry.message === "parked steer");
+			const parkedFollow = trace.find((entry) => entry.message === "parked followUp");
+			check("parked steer launches as steer", parkedSteer?.streamingBehavior === "steer", JSON.stringify(parkedSteer));
+			check("parked followUp launches as followUp", parkedFollow?.streamingBehavior === "followUp", JSON.stringify(parkedFollow));
+		} finally {
+			parkedSlot();
+		}
+	});
+	if (parkedRec) {
+		const pendingLeft = await registry.drainPendingMessages(parkedAgentDir, parkedRec.runId);
+		check("launch drained parked messages", pendingLeft.length === 0, JSON.stringify(pendingLeft));
+		await spawn.cancelSubagent(parkedAgentDir, registry.readRecords(parkedAgentDir).find((r) => r.runId === parkedRec.runId) ?? parkedRec);
+		await spawn.terminateOwnedSubagents([parkedRec.runId]);
+	}
 
 	if (process.platform === "linux") {
 		const pidProbe = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {

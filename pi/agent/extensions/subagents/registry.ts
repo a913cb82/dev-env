@@ -724,7 +724,7 @@ function appendPendingMessage(agentDir: string, runId: string, entry: PendingAge
 	atomicWrite(target, `${JSON.stringify(queued)}\n`);
 }
 
-/** Park a message for a queued/starting run; its session_start drains the queue. */
+/** Park a message for a queued run; its launcher drains the queue at startup. */
 export async function queuePendingMessage(
 	agentDir: string,
 	runId: string,

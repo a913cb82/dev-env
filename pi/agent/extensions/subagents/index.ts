@@ -17,7 +17,6 @@ import {
 	clearRecordPid,
 	clearReloadInterrupted,
 	descendantsOf,
-	drainPendingMessages,
 	executionResultKey,
 	forwardTargetForFailed,
 	getCachedRecords,
@@ -167,6 +166,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	 * next turn. One marker/abort covers the whole batch. */
 	const pendingMeshInterrupts: Array<{ from: string; text: string }> = [];
 	let ownInterruptPending = false;
+	/** Subagent sessions hold inbound mesh text until their first agent_start:
+	 * injecting during session_start would start a turn before the parent's
+	 * initial task prompt and make that prompt fail as "already processing". */
+	let hasRunStarted = false;
+	const pendingStartMesh: Array<{ from: string; mode: SubagentMessageMode; text: string }> = [];
 	let meshServer: MeshServer | undefined;
 	let meshWarned = false;
 	// Bind with retries: a resumed session can race its own dying predecessor
@@ -294,6 +298,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			await appendAgentMessage(getAgentDir(), runtime.runId, { from, mode, text });
 		} catch {
 			// Audit never blocks delivery.
+		}
+		if (!hasRunStarted && runtime.depth > 0) {
+			pendingStartMesh.push({ from, mode, text });
+			return;
 		}
 		if (mode === "interrupt") {
 			// Ancestor interrupt on a busy target: mark the run, abort its
@@ -513,10 +521,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		agentActive = true;
 		deliveryPaused = false;
 		activeSignal = ctx.signal;
-		// Own-turn abort for mesh interrupts: every turn arms a fresh
-		// handle, and a handle only matters while a turn runs (a fresh
-		// session has no turn to stop, so no handle is needed yet).
+		// Own-turn abort for mesh interrupts: every turn arms a fresh handle.
 		if (ctx && typeof ctx.abort === "function") abortOwn = () => ctx.abort();
+		hasRunStarted = true;
+		if (pendingStartMesh.length > 0) {
+			const pending = pendingStartMesh.splice(0);
+			void (async () => {
+				for (const item of pending) {
+					if (shuttingDown) break;
+					// An interrupt to a not-yet-started target waits as a steer.
+					await injectMeshNow(item.from, item.mode === "interrupt" ? "steer" : item.mode, item.text);
+				}
+			})();
+		}
 	});
 	pi.on("message_end", (event) => {
 		if (event.message.role === "assistant" && event.message.stopReason === "aborted") deliveryPaused = true;
@@ -593,6 +610,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		notifiedResults.clear();
 		const runId = process.env.PI_SUBAGENT_RUN_ID || ctx.sessionManager.getSessionId();
 		const rootRunId = process.env.PI_SUBAGENT_ROOT_ID || runId;
+		hasRunStarted = false;
+		pendingStartMesh.length = 0;
 		try { clearInterrupting(getAgentDir(), runId); } catch { /* best effort */ }
 		restoreReceipts(ctx.sessionManager.getBranch?.() ?? [], runId);
 		restoreCostFloor(costFloor, ctx.sessionManager);
@@ -662,23 +681,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			await sweepStaleSockets(meshSocketDir(meshAgentDir), (file) => liveNames.has(file));
 		} catch {
 		// Sweep is hygiene; a failure must not break startup.
-		}
-		// Parked messages (queued while this run had no session) drain in order.
-		try {
-			const pending = await drainPendingMessages(meshAgentDir, runtime!.runId);
-			for (const message of pending) {
-				try {
-					await pi.sendMessage(
-						{ content: `[${senderName(message.from)}] ${message.text}` },
-						{ triggerTurn: true, deliverAs: message.mode },
-					);
-				} catch {
-					// Session ending: remaining parked messages are dropped.
-					break;
-				}
-			}
-		} catch {
-			// No pending queue, no problem.
 		}
 		})().catch(() => {
 			// Mesh setup is best effort and never breaks session startup.
