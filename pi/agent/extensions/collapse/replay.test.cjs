@@ -629,9 +629,10 @@ const loadFixture = (name) =>
       tailLine !== undefined && !/\d\.\dk/.test(tailLine), after);
   }
 
-  // R15. A streaming mixed row (thinking then its own prose) must NOT be
-  // hosted: the prose follows the thinking, so the collapsed thinking block
-  // belongs above the prose, not inside a block below it.
+  // R15. A streaming mixed row (thinking then its own prose) joins the tool
+  // block above immediately: the thinking is already done once prose starts,
+  // so the block must not spin and no separate standalone row may sit above
+  // the streaming answer.
   {
     const world = driver.createWorld(PI, { width: 100 });
     await driver.restore(world, []);
@@ -648,21 +649,29 @@ const loadFixture = (name) =>
       { op: "tick" },
     ]);
     const lines = driver.dump(world).lines;
-    const header = lines.findIndex((l) => l.trim().startsWith("▸"));
-    check("mixed streaming row is not hoisted into the block",
-      header >= 0 && lines[header].includes("1 bash") && !lines[header].includes("thinking"),
-      lines.join("\n"));
-    // The thinking is not hoisted into the run (the run header has no
-    // thinking), but it is still a collapsed block in place above the prose.
-    const block = lines.findIndex((l) => l.includes("1 thinking") && !l.includes("bash"));
+    const header = lines.findIndex((l) => l.includes("bash"));
     const prose = lines.findIndex((l) => l.includes("PROSE AFTER"));
-    check("mixed streaming row keeps a collapsed block above its prose",
-      block >= 0 && prose > block && !lines[block].includes("LIVEOWN"), lines.join("\n"));
+    check("streaming mixed row hosts thinking in the block above",
+      header >= 0 && lines[header].includes("1 bash") && lines[header].includes("1 thinking"),
+      lines.join("\n"));
+    check("streaming mixed row spins no header while prose streams",
+      header >= 0 && lines[header].trimStart().startsWith("▸") &&
+        !/[\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f]/.test(lines[header]),
+      lines.join("\n"));
+    check("streaming mixed row keeps prose and no standalone thinking block",
+      prose > header && !lines.some((l) => /^\s*(?:[\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f]|▸)1 thinking\b/.test(l)),
+      lines.join("\n"));
+    driver.openRun(world, "a1");
+    const opened = driver.dump(world).lines;
+    const toolRow = opened.findIndex((l) => l.includes("echo one"));
+    const preview = opened.findIndex((l) => l.includes("LIVEOWN"));
+    const footer = opened.findIndex((l) => l.includes("Collapse"));
+    check("streaming mixed row preview sits inside the block",
+      preview > toolRow && footer > preview, opened.slice(Math.max(0, toolRow - 1), footer + 1).join("\n"));
   }
 
-  // R16. Prose arriving after the live host must pull the thinking back
-  // above its own prose as a collapsed block; the run must not keep counting
-  // it.
+  // R16. Prose arriving after the live host keeps the thinking in the block
+  // above; the active spinner stops and the prose stays mounted below.
   {
     const world = driver.createWorld(PI, { width: 100 });
     await driver.restore(world, []);
@@ -679,12 +688,30 @@ const loadFixture = (name) =>
     ]);
     const lines = driver.dump(world).lines;
     const header = lines.findIndex((l) => l.includes("bash"));
-    check("prose arrival releases the live thinking",
-      header >= 0 && !lines[header].includes("thinking"), lines.join("\n"));
-    const block = lines.findIndex((l) => /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏▸]1 thinking\b/.test(l));
+    check("prose arrival keeps the live thinking in the block",
+      header >= 0 && lines[header].includes("1 bash") && lines[header].includes("1 thinking"),
+      lines.join("\n"));
+    check("prose arrival stops the active spinner",
+      header >= 0 && lines[header].trimStart().startsWith("▸") &&
+        !/[\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f]/.test(lines[header]),
+      lines.join("\n"));
     const prose = lines.findIndex((l) => l.includes("PROSE ARRIVES"));
-    check("prose arrival keeps the collapsed block above its prose",
-      block >= 0 && prose > block && !lines.some((l) => l.includes("LIVEPROSE")), lines.join("\n"));
+    check("prose arrival keeps the block above its prose without a standalone row",
+      header >= 0 && prose > header && !lines.some((l) => l.includes("LIVEPROSE")) &&
+        !lines.some((l) => /^\s*(?:[\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f]|▸)1 thinking\b/.test(l)),
+      lines.join("\n"));
+    await driver.runLive(world, [
+      { op: "end", id: "b", stop: "stop" },
+      { op: "tick" },
+    ]);
+    const settled = driver.dump(world).lines;
+    const settledHeader = settled.findIndex((l) => l.includes("bash"));
+    check("settled answer keeps the thinking in the same block",
+      settledHeader >= 0 && settled[settledHeader].includes("1 bash") &&
+        settled[settledHeader].includes("1 thinking") &&
+        settled.some((l) => l.includes("PROSE ARRIVES")) &&
+        !settled.some((l) => l.includes("LIVEPROSE")),
+      settled.join("\n"));
   }
 
   // R17. The message's own tool mounts after the thinking: the live item

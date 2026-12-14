@@ -53,6 +53,10 @@ export type ThinkingItem = {
    *  lets an update find/move this item across a run re-plan; it is dropped
    *  when the completed detach replaces the item. */
   live?: object;
+  /** The thinking block is done because prose followed it even though the
+   *  assistant message is still streaming. The preview stays hosted without
+   *  claiming the run is active. */
+  liveDone?: boolean;
   /** The thinking block's own wall-clock span: message start, and completion
    *  for a settled item. A run header times the whole block, so a thinking
    *  lead or tail is included, not just the tool rows. */
@@ -449,7 +453,7 @@ export function runThinkingSpan(runId: number): { startedAt?: number; endedAt?: 
  *  host) still spins: the tool has not mounted, so nothing else shows the
  *  activity. */
 export function isSpinningLiveItem(item: ThinkingItem): boolean {
-  return item.live !== undefined &&
+  return item.live !== undefined && item.liveDone !== true &&
     (item.before === undefined || !traceEntries.has(item.before));
 }
 
@@ -744,6 +748,7 @@ function upsertLiveThinking(
   host: { runId: number; before?: string; after?: string },
   text: string,
   message?: unknown,
+  done = false,
 ): void {
   const timing = thinkingTiming(message ?? (row as { lastMessage?: unknown }).lastMessage);
   let info = liveThinkingByRow.get(row);
@@ -762,12 +767,16 @@ function upsertLiveThinking(
   const found = findLiveItem(info.token);
   let added = false;
   let moved = false;
+  let spinChanged = false;
   if (found) {
+    const wasSpinning = isSpinningLiveItem(found.item);
     found.item.text = text;
     found.item.before = host.before;
     found.item.after = host.after;
     found.item.startedAt = timing.startedAt;
     found.item.endedAt = timing.endedAt;
+    if (done) found.item.liveDone = true;
+    else delete found.item.liveDone;
     if (found.runId !== host.runId) {
       // A re-plan moved the item's run without touching this token.
       moved = true;
@@ -785,17 +794,21 @@ function upsertLiveThinking(
       liveItemByToken.set(info.token, { runId: host.runId, item: found.item });
       bumpLive(found.runId, true);
     }
+    spinChanged = wasSpinning !== isSpinningLiveItem(found.item);
   } else {
     added = true;
     const target = runThinking.get(host.runId) ?? [];
-    const item: ThinkingItem = { text, before: host.before, after: host.after, live: info.token, ...timing };
+    const item: ThinkingItem = {
+      text, before: host.before, after: host.after, live: info.token,
+      ...(done ? { liveDone: true } : {}), ...timing,
+    };
     target.push(item);
     runThinking.set(host.runId, target);
     liveItemByToken.set(info.token, { runId: host.runId, item });
   }
   const newlyHidden = !hiddenRuns.has(host.runId);
   hiddenRuns.add(host.runId);
-  bumpLive(host.runId, newlyHidden || isNewRow || added || moved);
+  bumpLive(host.runId, newlyHidden || isNewRow || added || moved || spinChanged);
   setRowLiveHosted(row, true);
   // A streaming row was marked standalone while it had no host; the run
   // owns it now, so its block label must not linger behind the open rows.
@@ -838,13 +851,19 @@ export function reconcileLiveThinking(pi: ExtensionAPI, message?: unknown): numb
       }
       return 0;
     }
-    if (ownProseAfterThinking(msg) || hasVisibleText((msg as { content?: unknown } | undefined)?.content)) {
+    const proseAfter = ownProseAfterThinking(msg);
+    const visible = hasVisibleText((msg as { content?: unknown } | undefined)?.content);
+    // A mixed streaming row only stays hosted when its thinking is followed
+    // by prose (the answer began; the thinking is done). Prose before the
+    // thinking still renders a standalone block above it; fail open there.
+    if (visible && (!proseAfter || hasVisibleBeforeThinking(msg))) {
       if (existing) {
         removeLiveThinking(row);
         restoreThinkingLabel(row, pi);
       }
       return 0;
     }
+    const mixedProse = visible && proseAfter;
     if (!hasThinkingText(msg)) {
       if (existing) {
         removeLiveThinking(row);
@@ -872,7 +891,7 @@ export function reconcileLiveThinking(pi: ExtensionAPI, message?: unknown): numb
         restoreThinkingLabel(row, pi);
         return 0;
       }
-      upsertLiveThinking(row, host, text, msg);
+      upsertLiveThinking(row, host, text, msg, mixedProse);
       return 1;
     }
     let host: { runId: number; before?: string; after?: string } | undefined;
@@ -889,7 +908,7 @@ export function reconcileLiveThinking(pi: ExtensionAPI, message?: unknown): numb
     if (!host) {
       return 0;
     }
-    upsertLiveThinking(row, host, text, msg);
+    upsertLiveThinking(row, host, text, msg, mixedProse);
     return 1;
   } catch {
     // Fail-open: the row keeps its own line; the completed pass retries.
@@ -1122,7 +1141,13 @@ export function detachPass(
       if (liveThinkingByRow.has(row)) {
         const settled = (row as { isStreaming?: unknown }).isStreaming !== true ||
           (message.stopReason != null && message.stopReason !== "pending");
-        if (settled || ownProseAfterThinking(message) || hasVisibleText((message as { content?: unknown } | undefined)?.content)) {
+        const visible = hasVisibleText((message as { content?: unknown } | undefined)?.content);
+        // Keep a mixed row's hosted live thinking while its answer streams;
+        // the liveDone flag stops the spinner and the completed pass adopts
+        // the item at message_end.
+        const keepMixed = !settled && visible && ownProseAfterThinking(message) &&
+          !hasVisibleBeforeThinking(message);
+        if (settled || (visible && !keepMixed)) {
           removeLiveThinking(row);
           clearPartialDetachedRow(row);
           restoreThinkingLabel(row, pi);
@@ -1239,7 +1264,10 @@ export function detachPass(
       // isSafeToDetach treats that as not completed.
       if (runId !== undefined && (row as { isStreaming?: unknown })?.isStreaming === true) {
         const text = extractThinkingText(message);
-        if (text && !ownProseAfterThinking(message) && !hasVisibleText((message as { content?: unknown } | undefined)?.content)) {
+        const visible = hasVisibleText((message as { content?: unknown } | undefined)?.content);
+        const mixedProse = visible && ownProseAfterThinking(message) &&
+          !hasVisibleBeforeThinking(message);
+        if (text && (!visible || mixedProse)) {
           // A same-message toolCall whose component has not mounted yet
           // already names the future run: anchor before it (above the tool
           // that is about to appear) instead of guessing the previous run
@@ -1247,7 +1275,7 @@ export function detachPass(
           const future = futureOwnTool(message);
           const host = future ? { runId: future.runId, before: future.toolCallId }
             : { runId, ...anchorFor(index, i, prev, runId) };
-          upsertLiveThinking(row, host, text, message);
+          upsertLiveThinking(row, host, text, message, mixedProse);
         }
         skip("streaming");
         continue;
