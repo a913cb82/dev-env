@@ -2529,6 +2529,28 @@ function check(name, cond, extra) {
 	polled = await waitRecord(spawnAgentDir, failRec.runId, (r) => ["completed", "failed"].includes(r.status));
 	check("failing child marked failed", polled && polled.status === "failed" && (polled.error || "").includes("fake failure"), polled && `${polled.status} ${polled.error}`);
 
+	// Real pi prints a "No project session found" warning on stderr for every
+	// freshly spawned --session-id child. A crash must report the exit, not
+	// that startup warning.
+	process.env.FAKE_STDERR = "Warning: No project session found with id 'fake-run'; creating a new session with that id.";
+	process.env.FAKE_MODE = "exit-on-prompt";
+	const crashRec = await spawn.startSubagent({ task: "crash", name: "crash-child" }, baseCtx());
+	await waitForFork(spawnAgentDir, crashRec.runId);
+	delete process.env.FAKE_MODE;
+	delete process.env.FAKE_STDERR;
+	const crashDone = await waitRecord(spawnAgentDir, crashRec.runId, (r) => r.status === "failed");
+	check("benign startup warning does not mask crash exit", crashDone?.status === "failed" && /exited with code 2/.test(crashDone.error || "") && !/No project session/.test(crashDone.error || ""), crashDone && `${crashDone.status} ${crashDone.error}`);
+	if (process.platform !== "win32") {
+		process.env.FAKE_STDERR = "Warning: No project session found with id 'fake-run'; creating a new session with that id.";
+		process.env.FAKE_MODE = "kill-on-prompt";
+		const killedRec = await spawn.startSubagent({ task: "killed", name: "killed-child" }, baseCtx());
+		await waitForFork(spawnAgentDir, killedRec.runId);
+		delete process.env.FAKE_MODE;
+		delete process.env.FAKE_STDERR;
+		const killedDone = await waitRecord(spawnAgentDir, killedRec.runId, (r) => r.status === "failed");
+		check("killed child reports its signal", killedDone?.status === "failed" && /killed by signal SIGKILL/.test(killedDone.error || "") && !/No project session/.test(killedDone.error || ""), killedDone && `${killedDone.status} ${killedDone.error}`);
+	}
+
 	// depth and thinking validation still throw synchronously
 	let thinkingThrew = false;
 	try {

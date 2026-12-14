@@ -14,6 +14,8 @@ const mode = process.env.FAKE_MODE ?? "";
 const gateDir = process.env.FAKE_GATE_DIR ?? "";
 const stateGate = process.env.FAKE_STATE_GATE ?? "";
 
+if (process.env.FAKE_STDERR) process.stderr.write(`${process.env.FAKE_STDERR}\n`);
+
 if (gateDir && process.env.PI_SUBAGENT_RUN_ID) {
 	fs.mkdirSync(gateDir, { recursive: true });
 	fs.writeFileSync(path.join(gateDir, `${process.env.PI_SUBAGENT_RUN_ID}.commands.jsonl`), "");
@@ -251,6 +253,13 @@ process.stdin.on("data", (chunk) => {
 			}
 			const respondAndRun = () => {
 				line({ type: "response", id: command.id, command: command.type, success: true });
+				if (mode === "exit-on-prompt") {
+					process.exit(2);
+				}
+				if (mode === "kill-on-prompt") {
+					process.kill(process.pid, "SIGKILL");
+					return;
+				}
 				if (command.message === "ui-request") {
 				pendingUi = true;
 				line({ type: "extension_ui_request", id: "ui-1", method: "select", title: "Choose", options: ["approved", "denied"] });

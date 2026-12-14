@@ -31,6 +31,16 @@ import {
 import { EMPTY_USAGE, normalizeMessageMode, type AgentRecord, type SpawnAgentInput, type SubagentMessageMode, type SubagentSettings } from "./types.ts";
 
 const STDERR_LIMIT = 4000;
+
+/** Stderr diagnostics minus the harmless warning real pi prints for every new
+ * --session-id child. Crash reporting should not blame that warning. */
+function diagnosticStderr(stderr: string): string {
+	return stderr
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line && !/^Warning: No project session found with id '[^']+'; creating a new session with that id\.$/.test(line))
+		.join("\n");
+}
 const TERMINATION_WAIT_MS = 5000;
 const RPC_REQUEST_TIMEOUT_MS = 15_000;
 const RPC_STARTUP_TIMEOUT_MS = 30_000;
@@ -1206,7 +1216,7 @@ async function runSubagentProcess(
 				} else if (state.stopReason === "aborted") {
 					settle("cancelled", "Subagent was aborted");
 				} else if (state.stopReason === "error") {
-					settle("failed", state.errorMessage || stderr.trim() || "Subagent failed");
+					settle("failed", state.errorMessage || diagnosticStderr(stderr) || "Subagent failed");
 				} else {
 					record.latestText = state.finalText || record.latestText || "(no output)";
 					settle("completed");
@@ -1267,7 +1277,7 @@ async function runSubagentProcess(
 			stderr = `${stderr}${stderrDecoder.write(chunk)}`.slice(-STDERR_LIMIT);
 		});
 		launchedChild.stdin.on("error", (error) => failTransport(error));
-		launchedChild.on("close", (code) => {
+		launchedChild.on("close", (code, signal) => {
 			closing = true;
 			lifetime.abort();
 			clearInterrupting(context.agentDir, record.runId);
@@ -1277,7 +1287,8 @@ async function runSubagentProcess(
 			if (!transportError && lineLength) processLine(lineParts.join(""));
 			lineParts = [];
 			lineLength = 0;
-			const exitError = new Error(transportError || stderr.trim() || `Subagent exited with code ${code ?? 1}`);
+			const exitReason = signal ? `Subagent killed by signal ${signal}` : `Subagent exited with code ${code ?? 1}`;
+			const exitError = new Error(transportError || diagnosticStderr(stderr) || exitReason);
 			rejectPending(exitError);
 			const wasCancelled = record.status === "cancelled" || diskCancelled();
 			const onDisk = readRecords(context.agentDir).find((candidate) => candidate.runId === record.runId);
