@@ -37,10 +37,14 @@ function check(name, cond, extra) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// Deterministic macrotask flush + freeze-immune polling: iterations resume
-// after any stall, so only content (never clocks) decides.
+// Deterministic macrotask flush + condition polling with a generous cap: only
+// content decides, and the cap turns a hung condition into a failed check
+// instead of an infinite hang.
 const tick = () => new Promise((resolveTick) => setImmediate(resolveTick));
-const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await sleep(25); };
+const until = async (seen) => {
+	const deadline = Date.now() + 60_000;
+	while (!seen() && Date.now() < deadline) await sleep(10);
+};
 
 (async () => {
 	const mesh = await jiti.import(path.join(HERE, "mesh.ts"));
@@ -72,7 +76,7 @@ const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await s
 	check("deliver resolves to a live peer", receivedB.length === 1 && receivedB[0].payload.text === "direct" && receivedB[0].from === "run-aaa", receivedB.length);
 	let offlineThrew = false;
 	try {
-		await mesh.deliverMeshMessage({ socketDir, toRunId: "run-gone", fromRunId: "run-aaa", type: "followUp", text: "lost", waitMs: 150 });
+		await mesh.deliverMeshMessage({ socketDir, toRunId: "run-gone", fromRunId: "run-aaa", type: "followUp", text: "lost", waitMs: 30 });
 	} catch (error) {
 		offlineThrew = true;
 	}
@@ -126,7 +130,7 @@ const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await s
 	const blackHole = await mesh.startMeshServer({ socketDir, runId: "run-hole", autoAck: false, onMessage: () => {} });
 	let timedOut = false;
 	try {
-		await mesh.sendMeshMessage({ socketDir, toRunId: "run-hole", fromRunId: "run-aaa", type: "steer", payload: { text: "x" }, timeoutMs: 200 });
+		await mesh.sendMeshMessage({ socketDir, toRunId: "run-hole", fromRunId: "run-aaa", type: "steer", payload: { text: "x" }, timeoutMs: 30 });
 	} catch (error) {
 		timedOut = /timed.?out/i.test(String(error && error.message));
 	}
@@ -202,16 +206,19 @@ const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await s
 	check("wait resolves once the server appears", waitResolved === true && fs.existsSync(waitPath));
 	let waitTimedOut = false;
 	try {
-		await mesh.waitForMeshSocket(socketDir, "run-never", { timeoutMs: 150, intervalMs: 25 });
+		await mesh.waitForMeshSocket(socketDir, "run-never", { timeoutMs: 30, intervalMs: 5 });
 	} catch (error) {
 		waitTimedOut = /offline|timed?\s?out/i.test(String(error && error.message));
 	}
 	check("wait rejects when no server appears", waitTimedOut);
 	const aborter = new AbortController();
-	setTimeout(() => aborter.abort(), 50);
+	const abortedWait = mesh.waitForMeshSocket(socketDir, "run-never", { timeoutMs: 5000, signal: aborter.signal });
+	// Listener registration is synchronous inside the constructor; aborting now
+	// exercises the abort path without a timer race.
+	aborter.abort();
 	let waitAborted = false;
 	try {
-		await mesh.waitForMeshSocket(socketDir, "run-never", { timeoutMs: 5000, signal: aborter.signal });
+		await abortedWait;
 	} catch (error) {
 		waitAborted = /abort/i.test(String(error && error.message));
 	}
@@ -285,8 +292,9 @@ const until = async (seen) => { for (let i = 0; i < 200 && !seen(); i++) await s
 	check("race fixture bound", fs.existsSync(raced.socketPath));
 	const closing = raced.close();
 	const raced2 = await mesh.startMeshServer({ socketDir, runId: "run-raced", onMessage: () => {} });
+	// close() resolves only after its token/birthtime check and any unlink, so
+	// awaiting it drains the old owner without a timer.
 	await closing;
-	await new Promise((resolve) => setTimeout(resolve, 10));
 	check("interleaved rebind keeps its file", fs.existsSync(raced2.socketPath));
 	await raced2.close();
 	for (const server of waitServers) await server.close();

@@ -48,6 +48,23 @@ function check(name, cond, extra) {
 		console.error(`FAIL - ${name}${extra !== undefined ? `: ${extra}` : ""}`);
 	}
 }
+// Condition wait with a generous cap (never a fixed sleep).
+async function until(predicate, timeoutMs = 60_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (true) {
+		if (await predicate()) return true;
+		if (Date.now() >= deadline) return !!(await predicate());
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+async function waitRecord(registry, dir, runId, predicate, timeoutMs) {
+	let row;
+	const ok = await until(() => {
+		row = registry.readRecords(dir).find((r) => r.runId === runId);
+		return !!(row && predicate(row));
+	}, timeoutMs);
+	return ok ? row : row;
+}
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
 let counter = 0;
@@ -149,12 +166,7 @@ function assistantMessage(text, msgUsage) {
 	});
 	const woken = await self.maybeWakeParent({ agentDir: wakeDir, ownRunId: "wg", canLaunch: () => true, buildContext: wakeCtx });
 	check("settled parent wakes", woken === "resumed", woken);
-	let wokenRecord;
-	for (let i = 0; i < 200; i++) {
-		wokenRecord = registry.readRecords(wakeDir).find((r) => r.runId === "wp");
-		if (wokenRecord && wokenRecord.status === "completed" && (wokenRecord.latestText ?? "").includes("fake done")) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const wokenRecord = await waitRecord(registry, wakeDir, "wp", (r) => r.status === "completed" && (r.latestText ?? "").includes("fake done"));
 	check("woken parent runs its notification turn", wokenRecord?.status === "completed" && (wokenRecord?.latestText ?? "").includes("fake done"),
 		JSON.stringify({ status: wokenRecord?.status, text: wokenRecord?.latestText }));
 	check("wake keeps the original parent", wokenRecord?.parentRunId === "root", wokenRecord?.parentRunId);
@@ -184,12 +196,7 @@ function assistantMessage(text, msgUsage) {
 	registry.saveRecord(wakeDir, makeRecord({ runId: "fg", parentRunId: "fp", name: "failed-grandchild", status: "completed", latestText: "fg done" }));
 	const forwardedWake = await self.maybeWakeParent({ agentDir: wakeDir, ownRunId: "fg", canLaunch: () => true, buildContext: wakeCtx });
 	check("failed parent wake forwards upward", forwardedWake === "resumed", forwardedWake);
-	let gpRecord;
-	for (let i = 0; i < 200; i++) {
-		gpRecord = registry.readRecords(wakeDir).find((r) => r.runId === "gp");
-		if (gpRecord && gpRecord.status === "completed" && (gpRecord.latestText ?? "").includes("fake done")) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const gpRecord = await waitRecord(registry, wakeDir, "gp", (r) => r.status === "completed" && (r.latestText ?? "").includes("fake done"));
 	check("forwarded wake runs the grandparent", gpRecord?.latestText?.includes("fake done"), gpRecord && gpRecord.latestText);
 	check("failed parent is never resumed", registry.readRecords(wakeDir).find((r) => r.runId === "fp")?.status === "failed");
 	delete process.env.PI_SUBAGENT_COMMAND;

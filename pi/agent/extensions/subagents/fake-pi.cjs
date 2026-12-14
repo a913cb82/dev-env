@@ -5,21 +5,28 @@
 // active (steer/follow-up) is queued and processed after the current turn
 // settles. Without this, overlapping fake turns settle out of order and make
 // timing-sensitive assertions nondeterministic.
+const fs = require("node:fs");
+const path = require("node:path");
 const text = process.env.FAKE_TEXT ?? "fake done";
-const delay = Number(process.env.FAKE_DELAY_MS ?? 0);
 const exitCode = Number(process.env.FAKE_EXIT ?? 0);
 const sessionId = process.env.FAKE_SESSION_ID ?? process.env.PI_SUBAGENT_RUN_ID ?? "fake-session";
 const mode = process.env.FAKE_MODE ?? "";
+const gateDir = process.env.FAKE_GATE_DIR ?? "";
+const stateGate = process.env.FAKE_STATE_GATE ?? "";
+
+if (gateDir && process.env.PI_SUBAGENT_RUN_ID) {
+	fs.mkdirSync(gateDir, { recursive: true });
+	fs.writeFileSync(path.join(gateDir, `${process.env.PI_SUBAGENT_RUN_ID}.commands.jsonl`), "");
+}
 
 if (process.env.FAKE_ARGS_DIR && process.env.PI_SUBAGENT_RUN_ID) {
-	const fs = require("node:fs");
 	fs.mkdirSync(process.env.FAKE_ARGS_DIR, { recursive: true });
 	fs.writeFileSync(
-		require("node:path").join(process.env.FAKE_ARGS_DIR, `${process.env.PI_SUBAGENT_RUN_ID}.json`),
+		path.join(process.env.FAKE_ARGS_DIR, `${process.env.PI_SUBAGENT_RUN_ID}.json`),
 		JSON.stringify(process.argv.slice(2)),
 	);
 	fs.writeFileSync(
-		require("node:path").join(process.env.FAKE_ARGS_DIR, `${process.env.PI_SUBAGENT_RUN_ID}.env.json`),
+		path.join(process.env.FAKE_ARGS_DIR, `${process.env.PI_SUBAGENT_RUN_ID}.env.json`),
 		JSON.stringify({
 			PI_SUBAGENT_MAX_DEPTH: process.env.PI_SUBAGENT_MAX_DEPTH,
 			PI_SUBAGENT_DEPTH_FLAG_OVERRIDE: process.env.PI_SUBAGENT_DEPTH_FLAG_OVERRIDE,
@@ -35,6 +42,7 @@ let line = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 let runCount = 0;
 let runActive = false;
+/** Cancels a held turn's wake-up wait; null when the turn is not held. */
 let pendingFinish = null;
 const queue = [];
 
@@ -110,8 +118,35 @@ function startRun(message, kind) {
 		line(messageEnd);
 		settle();
 	};
-	if (delay > 0) pendingFinish = setTimeout(finish, delay);
-	else finish();
+	if (!gateDir) {
+		finish();
+		return;
+	}
+	// Deterministic turn gate: signal that this turn is live, then hold its
+	// finish until the test writes <runId>.<turn>.go. No wall-clock delay.
+	const runId = process.env.PI_SUBAGENT_RUN_ID ?? sessionId;
+	const gateBase = path.join(gateDir, `${runId}.${currentRun}`);
+	fs.mkdirSync(gateDir, { recursive: true });
+	fs.writeFileSync(`${gateBase}.ready`, String(process.pid));
+	let timer;
+	const cancel = () => {
+		if (timer) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+	const poll = () => {
+		timer = undefined;
+		if (pendingFinish !== cancel) return;
+		if (fs.existsSync(`${gateBase}.go`)) {
+			pendingFinish = null;
+			finish();
+			return;
+		}
+		timer = setTimeout(poll, 5);
+	};
+	pendingFinish = cancel;
+	poll();
 }
 
 // Like real pi, abort ends the turn: the pending finish (if any) is dropped
@@ -120,7 +155,7 @@ function abortTurn() {
 	if (!runActive) return;
 	runActive = false;
 	if (pendingFinish) {
-		clearTimeout(pendingFinish);
+		pendingFinish();
 		pendingFinish = null;
 	}
 	line({ type: "message_end",
@@ -151,32 +186,43 @@ process.stdin.on("data", (chunk) => {
 		if (!raw.trim()) continue;
 		let command;
 		try { command = JSON.parse(raw); } catch { continue; }
+		if (gateDir) {
+			try {
+				const runId = process.env.PI_SUBAGENT_RUN_ID ?? sessionId;
+				fs.appendFileSync(path.join(gateDir, `${runId}.commands.jsonl`), `${JSON.stringify({
+					type: command.type, message: command.message, streamingBehavior: command.streamingBehavior, active: runActive, runCount,
+				})}\n`);
+			} catch { /* trace is best effort */ }
+		}
 		if (command.type === "get_state") {
 			if (mode === "ignore-state") continue;
-			const stateDelay = Number(process.env.FAKE_STATE_DELAY_MS ?? 0);
 			const respondState = () => line({ type: "response", id: command.id, command: "get_state", success: true, data: {
 				sessionId, thinkingLevel: "off", isStreaming: false, isCompacting: false,
 				steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
 				autoCompactionEnabled: true, messageCount: 0, pendingMessageCount: 0,
 			} });
-			// Simulates a child whose boot drags (frozen/saturated box).
-			if (stateDelay > 0) setTimeout(respondState, stateDelay);
-			else respondState();
+			if (stateGate) {
+				// Deterministic slow boot: signal the request, then wait for <runId>.go.
+				const runId = process.env.PI_SUBAGENT_RUN_ID ?? sessionId;
+				const gateBase = path.join(stateGate, runId);
+				fs.mkdirSync(stateGate, { recursive: true });
+				fs.writeFileSync(`${gateBase}.ready`, String(process.pid));
+				const pollState = () => {
+					if (!fs.existsSync(`${gateBase}.go`)) {
+						setTimeout(pollState, 5);
+						return;
+					}
+					respondState();
+				};
+				pollState();
+			} else respondState();
 			if (mode === "close-stdin") {
-				require("node:fs").closeSync(0);
+				fs.closeSync(0);
 				process.stdin.destroy();
 				setInterval(() => {}, 1000);
 			}
 		} else if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
 			if (command.message === "hang") continue;
-			if (typeof command.message === "string" && command.message.startsWith("delay-rpc ")) {
-				const ms = Number(command.message.slice("delay-rpc ".length));
-				setTimeout(() => {
-					line({ type: "response", id: command.id, command: command.type, success: true });
-					run(command.message, command.streamingBehavior ? "steer" : command.type);
-				}, Number.isFinite(ms) && ms >= 0 ? ms : 250);
-				continue;
-			}
 			if (command.message === "reject") {
 				line({ type: "response", id: command.id, command: command.type, success: false, error: "fake rejection" });
 				continue;
@@ -190,7 +236,7 @@ process.stdin.on("data", (chunk) => {
 					run(command.message, command.streamingBehavior ? "steer" : command.type);
 				}
 			};
-			if (mode === "coalesced-settle" && !delay) {
+			if (mode === "coalesced-settle" && !gateDir) {
 				const out = [];
 				const realLine = line;
 				line = (obj) => { out.push(`${JSON.stringify(obj)}\n`); };

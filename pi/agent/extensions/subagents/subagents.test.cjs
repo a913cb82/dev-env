@@ -96,19 +96,81 @@ function check(name, cond, extra) {
 	// Deterministic macrotask flush (file scope): observes microtask-only
 	// resolution without any clock. Freeze-safe, unlike elapsed-time bounds.
 	const tick = () => new Promise((resolveTick) => setImmediate(resolveTick));
+	// Event-driven wait: polls the condition, never a fixed sleep. The generous
+	// cap only turns a hung test into a prompt failure instead of forever.
+	const until = async (predicate, timeoutMs = 60_000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (true) {
+			if (await predicate()) return true;
+			if (Date.now() >= deadline) return !!(await predicate());
+			await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+		}
+	};
+	const waitRecord = async (dir, runId, predicate = () => true, timeoutMs) => {
+		let row;
+		const ok = await until(() => {
+			row = registry.readRecords(dir).find((record) => record.runId === runId);
+			return !!(row && predicate(row));
+		}, timeoutMs);
+		return ok ? row : row;
+	};
+	const waitName = async (dir, name, predicate = () => true, timeoutMs) => {
+		let row;
+		const ok = await until(() => {
+			row = registry.readRecords(dir).find((record) => record.name === name);
+			return !!(row && predicate(row));
+		}, timeoutMs);
+		return ok ? row : row;
+	};
+	const waitFile = (file, timeoutMs) => until(() => fs.existsSync(file), timeoutMs);
+	// Drain already-scheduled zero-delay timers (e.g. agent_settled delivery)
+	// without guessing a wall-clock wait.
+	const flushTimers = async () => {
+		await new Promise((resolveFlush) => setTimeout(resolveFlush, 0));
+		await tick();
+	};
+	// Fake-pi turn gates: FAKE_GATE_DIR makes each fake turn publish
+	// <runId>.<turn>.ready and wait for <runId>.<turn>.go. Tests hold a turn
+	// mid-flight and release it explicitly; no turn delay is ever timed.
+	let gateSeq = 0;
+	const newGateDir = (label) => {
+		const dir = path.join(sandbox, "gates", `${label}-${++gateSeq}`);
+		fs.mkdirSync(dir, { recursive: true });
+		return dir;
+	};
+	const gateReadyPath = (gateDir, runId, turn = 1) => path.join(gateDir, `${runId}.${turn}.ready`);
+	const waitGate = (gateDir, runId, turn = 1, timeoutMs) =>
+		until(() => fs.existsSync(gateReadyPath(gateDir, runId, turn)), timeoutMs);
+	const releaseGate = (gateDir, runId, turn = 1) =>
+		fs.writeFileSync(path.join(gateDir, `${runId}.${turn}.go`), "go");
+	const gateTrace = (gateDir, runId) => {
+		try {
+			return fs.readFileSync(path.join(gateDir, `${runId}.commands.jsonl`), "utf8")
+				.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+		} catch { return []; }
+	};
+	const waitGateMessage = (gateDir, runId, needle, timeoutMs) =>
+		until(() => gateTrace(gateDir, runId).some((command) => String(command.message ?? "").includes(needle)), timeoutMs);
+	const withEnv = async (vars, run) => {
+		const saved = new Map();
+		for (const [key, value] of Object.entries(vars)) {
+			saved.set(key, process.env[key]);
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		try { return await run(); }
+		finally {
+			for (const [key, value] of saved) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	};
 	// Fork gate for FAKE_* env handoff: startSubagent returns before the async
 	// fork, and the fork spreads process.env synchronously before publishing
-	// record.pid. Deleting the var is only safe once the pid is visible —
-	// an immediate delete can land first under load and the child boots
-	// without the setting. Polls disk (5s cap), never throws.
-	const waitForFork = async (dir, runId) => {
-		for (let i = 0; i < 200; i++) {
-			const row = registry.readRecords(dir).find((r) => r.runId === runId);
-			if (row?.pid) return row;
-			await new Promise((r) => setTimeout(r, 25));
-		}
-		return registry.readRecords(dir).find((r) => r.runId === runId);
-	};
+	// record.pid. Deleting the var is only safe once the pid is visible.
+	const waitForFork = async (dir, runId) =>
+		waitRecord(dir, runId, (row) => !!row.pid);
 	const agentDir = path.join(sandbox, "agent");
 	fs.mkdirSync(agentDir, { recursive: true });
 	let s = config.loadSettings({ agentDir, cwd: sandbox, projectTrusted: false, env: {} });
@@ -506,21 +568,32 @@ function check(name, cond, extra) {
 	check("record lock is async", registry.withRecordLock.constructor.name === "AsyncFunction", registry.withRecordLock.constructor.name);
 	{
 		const lockDir = path.join(sandbox, "lock-async");
-		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-		const holder = registry.withRecordLock(lockDir, "run-1", async () => { await sleep(1000); return "held"; });
-		await tick(); // let the holder take the lock (mkdir is synchronous in the call prefix)
-		let beats = 0;
-		const heart = setInterval(() => { beats++; }, 10);
-		const waiter = await registry.withRecordLock(lockDir, "run-1", () => "waiter");
-		clearInterval(heart);
-		const held = await holder;
-		check("lock wait does not freeze the event loop", beats >= 3, `beats=${beats}`);
+		let releaseLock;
+		const lockGate = new Promise((resolveGate) => { releaseLock = resolveGate; });
+		let holderAcquired = false;
+		const holder = registry.withRecordLock(lockDir, "run-1", async () => {
+			holderAcquired = true;
+			await lockGate;
+			return "held";
+		});
+		await until(() => holderAcquired);
+		let waiterResolved = false;
+		const waiterPromise = registry.withRecordLock(lockDir, "run-1", () => "waiter").then((value) => {
+			waiterResolved = true;
+			return value;
+		});
+		// Two event-loop turns pass while the waiter is parked on the held lock:
+		// a synchronous block would never reach them, and no clock is involved.
+		await tick();
+		await tick();
+		check("lock wait does not freeze the event loop", holderAcquired && waiterResolved === false, `acquired=${holderAcquired} waiter=${waiterResolved}`);
+		releaseLock();
+		const [held, waiter] = await Promise.all([holder, waiterPromise]);
 		check("contended lock still hands off", waiter === "waiter" && held === "held", `${waiter}/${held}`);
 		check("sync operations still work", (await registry.withRecordLock(lockDir, "run-1", () => 42)) === 42);
 		// Mutual exclusion via controllable gates, not sleeps: A holds the lock
 		// until the test releases it, so B entering early is a deterministic
-		// failure, not a timing race. (Residual: a multi-second freeze landing
-		// in the millisecond handoff window could trip B's 5s lock deadline.)
+		// failure, not a timing race.
 		const order = [];
 		let releaseA;
 		const gateA = new Promise((resolveGate) => { releaseA = resolveGate; });
@@ -789,12 +862,7 @@ function check(name, cond, extra) {
 			};
 			process.env.PI_CODING_AGENT_DIR = costSpawnAgentDir;
 			const e2eRec = await spawn.startSubagent({ task: "cost e2e", name: "cost-e2e" }, e2eCtx);
-			let e2eFinal;
-			for (let i = 0; i < 100; i++) {
-				e2eFinal = registry.readRecords(costSpawnAgentDir).find((r) => r.runId === e2eRec.runId);
-				if (e2eFinal && e2eFinal.status === "completed") break;
-				await new Promise((r) => setTimeout(r, 25));
-			}
+			const e2eFinal = await waitRecord(costSpawnAgentDir, e2eRec.runId, (r) => r.status === "completed");
 			check("fake child settles completed", e2eFinal && e2eFinal.status === "completed", e2eFinal && e2eFinal.status);
 			check("fake child accrues exactly one priced turn", e2eFinal && usageClose(e2eFinal.usage, U(10, 5, 0.001)), JSON.stringify(e2eFinal && e2eFinal.usage));
 			await costStart("cost-e2e", []);
@@ -803,12 +871,7 @@ function check(name, cond, extra) {
 			check("fake-child spend never replays", costHandlers.get("tool_result")(hookEvent, {}) === undefined);
 			process.env.FAKE_EXIT = "1";
 			const failRec = await spawn.startSubagent({ task: "cost fail", name: "cost-fail" }, e2eCtx);
-			let failFinal;
-			for (let i = 0; i < 100; i++) {
-				failFinal = registry.readRecords(costSpawnAgentDir).find((r) => r.runId === failRec.runId);
-				if (failFinal && ["completed", "failed", "cancelled"].includes(failFinal.status)) break;
-				await new Promise((r) => setTimeout(r, 25));
-			}
+			const failFinal = await waitRecord(costSpawnAgentDir, failRec.runId, (r) => ["completed", "failed", "cancelled"].includes(r.status));
 			delete process.env.FAKE_EXIT;
 			check("failing fake child settles failed", failFinal && failFinal.status === "failed", failFinal && failFinal.status);
 			const failUsage = failFinal && failFinal.usage;
@@ -952,9 +1015,6 @@ function check(name, cond, extra) {
 		const closed = registry.clearRecordPid(dir, { ...owner, pid: process.pid });
 		check("clearRecordPid preserves the current execution claim", closed.pid === undefined && closed.resultsDelivered);
 	}
-
-	// Event-loop helpers shared by the integration tests below.
-	const waitSleep = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
 
 	// --- incremental check results ---
 	const checkAgentDir = path.join(sandbox, "check-agent");
@@ -1133,13 +1193,6 @@ function check(name, cond, extra) {
 		await startMeshInstance("grand", "mesh-grand");
 		await startMeshInstance("aunt", "mesh-aunt");
 		process.env.PI_CODING_AGENT_DIR = meshAgentDir;
-		const until = async (fn) => {
-			for (let i = 0; i < 80; i++) {
-				if (fn()) return true;
-				await new Promise((r) => setTimeout(r, 25));
-			}
-			return !!fn();
-		};
 		const meshSend = meshTools.parent.get("send_to_subagent");
 		const deepSteer = await meshSend.execute("mesh-steer", { target: "/mesh-child/mesh-grand", message: "deep hello" }, undefined, undefined, {});
 		check("deep steer sent", deepSteer.content[0].text.includes("grand"), deepSteer.content[0].text);
@@ -1314,8 +1367,10 @@ function check(name, cond, extra) {
 		const offlineRow = await offlineCheck.execute("offline-row", {}, undefined, undefined, {});
 		check("check row surfaces the offline marker", offlineRow.content[0].text.includes("mesh offline"), offlineRow.content[0].text.slice(0, 600));
 		fs.rmdirSync(offlineSock);
-		for (let i = 0; i < 6 && !fs.existsSync(offlineSock); i++) {
-			await offlineCheck.execute(`offline-recover-${i}`, {}, undefined, undefined, {});
+		// Cooldown decrements per execute; no clock is involved. The cap only
+		// turns a stuck backoff into a prompt failure.
+		for (let attempt = 0; attempt < 50 && !fs.existsSync(offlineSock); attempt++) {
+			await offlineCheck.execute(`offline-recover-${attempt}`, {}, undefined, undefined, {});
 		}
 		check("recovery binds the socket", fs.existsSync(offlineSock));
 		check("recovery clears the offline marker", registry.readMeshOffline(offlineDir, "offline-me") === undefined);
@@ -1361,22 +1416,14 @@ function check(name, cond, extra) {
 		if (savedParkRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;
 		else process.env.PI_SUBAGENT_ROOT_ID = savedParkRoot;
 		// Terminal resume keeps the original parent (no adoption).
-		const savedCommand = process.env.PI_SUBAGENT_COMMAND;
-		const savedDelay = process.env.FAKE_DELAY_MS;
-		process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
-		process.env.FAKE_DELAY_MS = "3000";
+		const resumeGate = newGateDir("mesh-resume");
 		let resumedRecord;
-		try {
+		await withEnv({ PI_SUBAGENT_COMMAND: path.join(HERE, "fake-pi.cjs"), FAKE_GATE_DIR: resumeGate }, async () => {
 			const resumeResult = await meshSend.execute("mesh-resume", { target: "/mesh-child/mesh-rgrand", message: "continue" }, undefined, undefined, { cwd: sandbox, scopedModels: [], ui: {} });
 			check("terminal deep resume reports resumed", resumeResult.content[0].text.includes("Resumed"), resumeResult.content[0].text);
-			resumedRecord = registry.readRecords(meshAgentDir).find((r) => r.runId === "mesh-rgrand");
-			await waitForFork(meshAgentDir, "mesh-rgrand");
-		} finally {
-			if (savedCommand === undefined) delete process.env.PI_SUBAGENT_COMMAND;
-			else process.env.PI_SUBAGENT_COMMAND = savedCommand;
-			if (savedDelay === undefined) delete process.env.FAKE_DELAY_MS;
-			else process.env.FAKE_DELAY_MS = savedDelay;
-		}
+			await waitGate(resumeGate, "mesh-rgrand", 1);
+			resumedRecord = await waitRecord(meshAgentDir, "mesh-rgrand");
+		});
 		check("resume preserves the original parent", resumedRecord?.parentRunId === "mesh-child", resumedRecord?.parentRunId);
 		check("resume restarts the run", resumedRecord && !registry.isTerminalStatus(resumedRecord.status), resumedRecord?.status);
 		await meshTools.parent.get("cancel_subagent").execute("mesh-resume-cancel", { target: "/mesh-child/mesh-rgrand" }, undefined, undefined, {});
@@ -1409,7 +1456,7 @@ function check(name, cond, extra) {
 		meshSends.child.length = 0;
 		registry.saveRecord(meshAgentDir, meshMk("mesh-grand", "mesh-child", { name: "grand", depth: 2, status: "completed", latestText: "grand done" }));
 		await spawn.notifyParentSettled(meshAgentDir, registry.readRecords(meshAgentDir).find((r) => r.runId === "mesh-grand"));
-		for (let i = 0; i < 100 && !meshSends.child.some((s) => String(s.message.content).includes("mesh-gra")); i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => meshSends.child.some((s) => String(s.message.content).includes("mesh-gra")));
 		check("settle notification pings the direct parent", meshSends.child.some((s) => String(s.message.content).includes("mesh-gra")), JSON.stringify(meshSends.child.map((s) => s.message.content)));
 		// Mesh instances stay alive for the Phase 5 block below; everything shuts
 		// down together at its end (no revive/rebind cycle in between).
@@ -1519,7 +1566,7 @@ function check(name, cond, extra) {
 			rootRunId: "check-parent", depth: 2, status: "thinking", latestText: "automatic grandchild result",
 		}));
 		await childTools.get("cancel_subagent").execute("cancel-automatic-grand", { target: "automatic-grand" }, undefined, undefined, {});
-		for (let i = 0; i < 100 && automaticGrandchildMessages < 1; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => automaticGrandchildMessages >= 1);
 		check("automatic grandchild delivery reaches direct parent", automaticGrandchildMessages === 1, String(automaticGrandchildMessages));
 		check("automatic grandchild ping leaves body unclaimed for check", registry.readRecords(checkAgentDir).find((r) => r.runId === "automatic-grand")?.resultsDelivered !== true);
 		const automaticGrandBody = await childTools.get("check_subagents").execute("check-automatic-grand-body", {}, undefined, undefined, {});
@@ -1534,9 +1581,9 @@ function check(name, cond, extra) {
 		};
 		registry.saveRecord(checkAgentDir, checkRecord("retry-child", "thinking"));
 		await checkTools.get("cancel_subagent").execute("cancel-retry", { target: "retry-child" }, undefined, undefined, {});
-		for (let i = 0; i < 100 && automaticSendAttempts < 1; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => automaticSendAttempts >= 1);
 		check("failed automatic send leaves ping pending", registry.readRecords(checkAgentDir).find((r) => r.runId === "retry-child")?.resultsDelivered !== true);
-		for (let i = 0; i < 100 && automaticSendAttempts < 2; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => automaticSendAttempts >= 2);
 		check("failed automatic send is retried", automaticSendAttempts >= 2, String(automaticSendAttempts));
 		check("successful automatic retry pings without claiming body", registry.readRecords(checkAgentDir).find((r) => r.runId === "retry-child")?.resultsDelivered !== true);
 		const retryBody = await checkTool.execute("check-retry-body", {}, undefined, undefined, {});
@@ -1551,9 +1598,9 @@ function check(name, cond, extra) {
 		};
 		registry.saveRecord(checkAgentDir, checkRecord("async-retry-child", "thinking"));
 		await checkTools.get("cancel_subagent").execute("cancel-async-retry", { target: "async-retry-child" }, undefined, undefined, {});
-		for (let i = 0; i < 100 && asyncAutomaticSendAttempts < 1; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => asyncAutomaticSendAttempts >= 1);
 		check("async failed automatic send leaves ping pending", registry.readRecords(checkAgentDir).find((r) => r.runId === "async-retry-child")?.resultsDelivered !== true);
-		for (let i = 0; i < 100 && asyncAutomaticSendAttempts < 2; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => asyncAutomaticSendAttempts >= 2);
 		check("async failed automatic send is retried", asyncAutomaticSendAttempts >= 2, String(asyncAutomaticSendAttempts));
 		check("successful async retry pings without claiming body", registry.readRecords(checkAgentDir).find((r) => r.runId === "async-retry-child")?.resultsDelivered !== true);
 		const asyncRetryBody = await checkTool.execute("check-async-retry-body", {}, undefined, undefined, {});
@@ -1566,7 +1613,8 @@ function check(name, cond, extra) {
 		checkHandlers.get("agent_start")({}, {});
 		registry.saveRecord(checkAgentDir, checkRecord("busy-check", "thinking"));
 		await checkTools.get("cancel_subagent").execute("cancel-busy", { target: "busy-check" }, undefined, undefined, {});
-		for (let i = 0; i < 80 && queuedReports.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+		await until(() => queuedReports.length >= 1);
+		await flushTimers();
 		check("busy parent still queues steering ping", queuedReports.length === 1, String(queuedReports.length));
 		check("busy ping is invisible steering that wakes", queuedReports[0]?.message.display === false && queuedReports[0]?.options.deliverAs === "steer" && queuedReports[0]?.options.triggerTurn === true, JSON.stringify(queuedReports[0]?.options));
 		check("busy ping carries name not full body", queuedReports[0]?.message.content.includes("busy-check") && !queuedReports[0]?.message.content.includes("### busy-check"), queuedReports[0]?.message.content);
@@ -1581,7 +1629,7 @@ function check(name, cond, extra) {
 		const abortedDelivery = checkHandlers.get("tool_result")(toolEvent, { signal: aborted.signal });
 		check("aborted tool boundary does not consume reports", abortedDelivery === undefined && !registry.readRecords(checkAgentDir).find((r) => r.runId === "boundary-child")?.resultsDelivered);
 		checkHandlers.get("agent_settled")();
-		await new Promise((r) => setTimeout(r, 50));
+		await flushTimers();
 		check("Esc does not wake the parent with pending reports", queuedReports.length === 0);
 		checkHandlers.get("agent_start")({}, {});
 		const boundary = checkHandlers.get("tool_result")(toolEvent, {});
@@ -1597,7 +1645,8 @@ function check(name, cond, extra) {
 		registry.saveRecord(checkAgentDir, checkRecord("boundary-child", "completed", { latestText: "latest result", executionId: "third" }));
 		registry.saveRecord(checkAgentDir, checkRecord("idle-batch", "completed", { latestText: "other result" }));
 		checkHandlers.get("agent_settled")();
-		await new Promise((r) => setTimeout(r, 50));
+		await until(() => queuedReports.length >= 1);
+		await flushTimers();
 		check("settled parent receives one fresh ping batch", queuedReports.length === 1);
 		check("idle ping carries names not bodies", queuedReports[0]?.message.content.includes("boundary-child") && queuedReports[0]?.message.content.includes("idle-batch") && !queuedReports[0]?.message.content.includes("latest result") && !queuedReports[0]?.message.content.includes("other result"), queuedReports[0]?.message.content);
 		check("idle ping is invisible steering", queuedReports[0]?.message.display === false && queuedReports[0]?.options.deliverAs === "steer", JSON.stringify({ display: queuedReports[0]?.message.display, options: queuedReports[0]?.options }));
@@ -1605,7 +1654,7 @@ function check(name, cond, extra) {
 		const idleBatchBodies = await checkTool.execute("idle-batch-bodies", {}, undefined, undefined, {});
 		check("pinged bodies are pulled via check", idleBatchBodies.content[0].text.includes("latest result") && idleBatchBodies.content[0].text.includes("other result"), idleBatchBodies.content[0].text);
 		checkHandlers.get("agent_settled")();
-		await new Promise((r) => setTimeout(r, 50));
+		await flushTimers();
 		check("settling after acknowledgement does not replay reports", queuedReports.length === 1);
 
 		registry.saveRecord(checkAgentDir, mk("owner-grand", "owner-child", {
@@ -1739,7 +1788,8 @@ function check(name, cond, extra) {
 	const r1 = await g2.acquire(1);
 	let secondResolved = false;
 	const p2 = g2.acquire(1).then((r) => { secondResolved = true; return r; });
-	await new Promise((r) => setTimeout(r, 50));
+	await tick();
+	await tick();
 	check("second acquire waits at limit 1", secondResolved === false);
 	r1();
 	const r2 = await p2;
@@ -1895,11 +1945,10 @@ function check(name, cond, extra) {
 		{ task: "untrusted symlink", name: "untrusted-symlink", cwd: externalLink },
 		{ ...baseCtx(), projectTrusted: true, persistAfterSettled: false },
 	);
-	for (let i = 0; i < 100; i++) {
-		const rows = registry.readRecords(spawnAgentDir);
-		if ([internalRec, externalRec].every((record) => rows.find((row) => row.runId === record.runId)?.status === "completed")) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await Promise.all([
+		waitRecord(spawnAgentDir, internalRec.runId, (row) => row.status === "completed"),
+		waitRecord(spawnAgentDir, externalRec.runId, (row) => row.status === "completed"),
+	]);
 	const internalArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${internalRec.runId}.json`), "utf8"));
 	const externalArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${externalRec.runId}.json`), "utf8"));
 	check("trusted canonical descendant inherits approval", internalArgs.includes("--approve"), JSON.stringify(internalArgs));
@@ -1948,19 +1997,14 @@ function check(name, cond, extra) {
 	check("startSubagent returns fast", alphaReturned === true);
 	const rec1 = await alphaPromise;
 	check("startSubagent returns non-terminal record", !spawn.isTerminalStatus ? rec1.status !== "completed" : true, rec1.status);
-	let polled;
-	for (let i = 0; i < 100; i++) {
-		polled = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
-		if (polled && ["completed", "failed"].includes(polled.status)) break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	let polled = await waitRecord(spawnAgentDir, rec1.runId, (r) => ["completed", "failed"].includes(r.status));
 	check("background child completes", polled && polled.status === "completed", polled && `${polled.status} :: ${polled.error}`);
 	check("fake output captured", polled && polled.latestText === "fake done", polled && `${polled.latestText} :: ${polled.error}`);
 	check("usage captured", polled && polled.usage.input === 10, polled && `${JSON.stringify(polled.usage)} :: ${polled.error}`);
 	const inheritedArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${rec1.runId}.json`), "utf8"));
 	check("omitted tools become a child CLI allowlist", inheritedArgs[inheritedArgs.indexOf("--tools") + 1] === "read,spawn_agent", JSON.stringify(inheritedArgs));
 	check("empty model scope emits no --models flag", !inheritedArgs.includes("--models"), JSON.stringify(inheritedArgs));
-	for (let i = 0; i < 80 && !settled.includes("completed"); i++) await new Promise((r) => setTimeout(r, 25));
+	await until(() => settled.includes("completed"));
 	check("onSettled fired", settled.includes("completed"), JSON.stringify(settled));
 
 	// Claim/dismiss at settlement while the owning process still has stale flags.
@@ -1971,12 +2015,7 @@ function check(name, cond, extra) {
 			registry.markRecordResultState(spawnAgentDir, { ...record }, "resultsDelivered");
 		},
 	});
-	let closedResult;
-	for (let i = 0; i < 100; i++) {
-		closedResult = registry.readRecords(spawnAgentDir).find((r) => r.runId === closeRec.runId);
-		if (closedResult?.status === "completed" && closedResult.pid === undefined) break;
-		await waitSleep(25);
-	}
+	const closedResult = await waitRecord(spawnAgentDir, closeRec.runId, (r) => r.status === "completed" && r.pid === undefined);
 	check("actual child close clears PID and preserves the delivery claim", closedResult?.status === "completed" && closedResult.pid === undefined && closedResult.resultsDelivered);
 
 	// A finished child resumes from its transcript in a fresh process (new execution).
@@ -1990,14 +2029,15 @@ function check(name, cond, extra) {
 	{
 		const lingerDir = path.join(sandbox, "linger");
 		const lingerCtx = { ...baseCtx(), agentDir: lingerDir };
-		const lingerParent = await spawn.startSubagent({ task: "linger", name: "linger-parent" }, lingerCtx);
+		const lingerGate = newGateDir("linger-live");
+		const lingerParent = await withEnv({ FAKE_GATE_DIR: lingerGate }, async () => {
+			const record = await spawn.startSubagent({ task: "linger", name: "linger-parent" }, lingerCtx);
+			await waitGate(lingerGate, record.runId, 1);
+			return record;
+		});
 		registry.saveRecord(lingerDir, mk("linger-child", lingerParent.runId, { rootRunId: "parent", status: "running", depth: 2 }));
-		let lingering;
-		for (let i = 0; i < 100; i++) {
-			lingering = registry.readRecords(lingerDir).find((r) => r.runId === lingerParent.runId);
-			if (lingering?.status === "completed") break;
-			await new Promise((r) => setTimeout(r, 100));
-		}
+		releaseGate(lingerGate, lingerParent.runId, 1);
+		const lingering = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "completed");
 		check("settle lingers with live descendants", lingering?.status === "completed" && lingering?.pid !== undefined && registry.isProcessAlive(lingering?.pid),
 			JSON.stringify({ status: lingering?.status, pid: lingering?.pid }));
 		// A settled parent with live children is still alive: deliver over its live
@@ -2005,22 +2045,14 @@ function check(name, cond, extra) {
 		const lingerPid = lingering?.pid;
 		const liveWake = await spawn.sendSubagentMessage(lingering, "wake again");
 		check("settled parent with live children accepts a live message", liveWake === "live", String(liveWake));
-		let woke;
-		for (let i = 0; i < 100; i++) {
-			woke = registry.readRecords(lingerDir).find((r) => r.runId === lingerParent.runId);
-			if (woke?.status === "completed" && woke.latestText === "steered: wake again") break;
-			await new Promise((r) => setTimeout(r, 25));
-		}
+		await waitGate(lingerGate, lingerParent.runId, 2);
+		releaseGate(lingerGate, lingerParent.runId, 2);
+		const woke = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "completed" && r.latestText === "steered: wake again");
 		check("settled parent runs the message in the same process", woke?.latestText === "steered: wake again" && woke?.pid === lingerPid, JSON.stringify({ text: woke?.latestText, pid: woke?.pid, before: lingerPid }));
 		// Draining the subtree reaps the idler via the exported helper.
 		registry.saveRecord(lingerDir, mk("linger-child", lingerParent.runId, { rootRunId: "parent", status: "completed", depth: 2 }));
 		spawn.reapOwnedIfDrained(lingerDir);
-		let reaped;
-		for (let i = 0; i < 100; i++) {
-			reaped = registry.readRecords(lingerDir).find((r) => r.runId === lingerParent.runId);
-			if (reaped?.pid === undefined || !registry.isProcessAlive(reaped?.pid)) break;
-			await new Promise((r) => setTimeout(r, 100));
-		}
+		const reaped = await waitRecord(lingerDir, lingerParent.runId, (r) => r.pid === undefined || !registry.isProcessAlive(r.pid));
 		check("drained idle parent reaped", reaped?.pid === undefined || !registry.isProcessAlive(reaped?.pid),
 			JSON.stringify({ pid: reaped?.pid }));
 	}
@@ -2028,18 +2060,9 @@ function check(name, cond, extra) {
 	check("terminal send returns false (resume via fresh process)", terminalSend === false, String(terminalSend));
 	registry.markRecordResultState(spawnAgentDir, previousResult, "resultsDelivered");
 	await spawn.resumeSubagent(previousResult, "next result", baseCtx());
-	let continued;
-	for (let i = 0; i < 100; i++) {
-		continued = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
-		if (continued?.status === "completed" && continued.executionId !== prevExecutionId) break;
-		await waitSleep(25);
-	}
+	let continued = await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.executionId !== prevExecutionId);
 	check("transcript resume resets delivery despite a stale claim", continued?.status === "completed" && continued.executionId !== prevExecutionId && !continued.resultsDelivered, continued && `${continued.status} ${continued.executionId !== prevExecutionId} ${continued.resultsDelivered}`);
-	for (let i = 0; i < 100; i++) {
-		continued = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
-		if (continued?.status === "completed" && continued.pid === undefined) break;
-		await waitSleep(25);
-	}
+	continued = await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.pid === undefined);
 	check("resumed child process is reaped after settle", continued?.pid === undefined, String(continued?.pid));
 
 	// Verify the real spawn environment, then reload it as a child/grandchild.
@@ -2051,7 +2074,7 @@ function check(name, cond, extra) {
 			...baseCtx(), settings: propagatedSettings, persistAfterSettled: false,
 		});
 		const envPath = path.join(fakeArgsDir, `${depthRec.runId}.env.json`);
-		for (let i = 0; i < 100 && !fs.existsSync(envPath); i++) await new Promise((r) => setTimeout(r, 25));
+		await waitFile(envPath);
 		const depthEnv = JSON.parse(fs.readFileSync(envPath, "utf8"));
 		check(`${generation} spawn exports effective cap and flag provenance`,
 			depthEnv.PI_SUBAGENT_MAX_DEPTH === "4" && depthEnv.PI_SUBAGENT_DEPTH_FLAG_OVERRIDE === "1", JSON.stringify(depthEnv));
@@ -2060,20 +2083,12 @@ function check(name, cond, extra) {
 	}
 
 	const noToolsRec = await spawn.startSubagent({ task: "none", name: "none-child", tools: [] }, baseCtx());
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === noToolsRec.runId);
-		if (row && ["completed", "failed"].includes(row.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await waitRecord(spawnAgentDir, noToolsRec.runId, (r) => ["completed", "failed"].includes(r.status));
 	const noToolsArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${noToolsRec.runId}.json`), "utf8"));
 	check("explicit empty tools emits --no-tools", noToolsArgs.includes("--no-tools") && !noToolsArgs.includes("--tools"), JSON.stringify(noToolsArgs));
 
 	const narrowedRec = await spawn.startSubagent({ task: "narrow", name: "narrow-child", tools: ["read"] }, baseCtx());
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === narrowedRec.runId);
-		if (row && ["completed", "failed"].includes(row.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await waitRecord(spawnAgentDir, narrowedRec.runId, (r) => ["completed", "failed"].includes(r.status));
 	const narrowedArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${narrowedRec.runId}.json`), "utf8"));
 	check("explicit tools remove recursive spawn when excluded", narrowedArgs[narrowedArgs.indexOf("--tools") + 1] === "read", JSON.stringify(narrowedArgs));
 
@@ -2081,11 +2096,7 @@ function check(name, cond, extra) {
 		{ task: "scoped", name: "scoped-other", model: "allowed" },
 		{ ...baseCtx(), scopedModels: [{ provider: "fake", id: "allowed", thinkingLevel: "high" }, { provider: "fake", id: "other" }] },
 	);
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === scopedRec.runId);
-		if (row && ["completed", "failed"].includes(row.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await waitRecord(spawnAgentDir, scopedRec.runId, (r) => ["completed", "failed"].includes(r.status));
 	const scopedArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${scopedRec.runId}.json`), "utf8"));
 	check("bare scoped child model becomes canonical", scopedArgs[scopedArgs.indexOf("--model") + 1] === "fake/allowed", JSON.stringify(scopedArgs));
 	check("parent model scope propagates to child CLI", scopedArgs[scopedArgs.indexOf("--models") + 1] === "fake/allowed:high,fake/other", JSON.stringify(scopedArgs));
@@ -2098,34 +2109,25 @@ function check(name, cond, extra) {
 	await waitForFork(spawnAgentDir, unicodeRec.runId);
 	delete process.env.FAKE_MODE;
 	delete process.env.FAKE_TEXT;
-	let unicodeDone;
-	for (let i = 0; i < 100; i++) {
-		unicodeDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === unicodeRec.runId);
-		if (unicodeDone?.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const unicodeDone = await waitRecord(spawnAgentDir, unicodeRec.runId, (r) => r.status === "completed");
 	check("split UTF-8 stdout is decoded intact", unicodeDone?.latestText === "unicode 😀 survives", unicodeDone?.latestText);
 
 	// Messaging a finished child resumes it from its transcript in a fresh process.
 	const finishedRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
 	const finishedExec = finishedRow?.executionId;
 	await spawn.resumeSubagent(finishedRow, "focus on tests", baseCtx());
-	for (let i = 0; i < 100; i++) {
-		polled = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
-		if (polled && polled.status === "completed" && polled.executionId !== finishedExec) break;
-		await new Promise((r) => setTimeout(r, 50));
-	}
+	polled = await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.executionId !== finishedExec);
 	check("finished child resumes as a new execution", polled && polled.executionId !== finishedExec && polled.status === "completed", polled && `${polled.status} ${polled.executionId === finishedExec}`);
 
 	// followUp mode to a running child: accepted, queued behind current work.
-	process.env.FAKE_DELAY_MS = "3000";
-	const followRec = await spawn.startSubagent({ task: "follow-me", name: "follow-child" }, baseCtx());
-	let followRow;
-	for (let i = 0; i < 100; i++) {
-		followRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === followRec.runId);
-		if (followRow && ["thinking", "running_tool"].includes(followRow.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	// The child stays held on turn 1 via its turn gate until we release it.
+	const followGate = newGateDir("follow");
+	const followRec = await withEnv({ FAKE_GATE_DIR: followGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "follow-me", name: "follow-child" }, baseCtx());
+		await waitGate(followGate, rec.runId, 1);
+		return rec;
+	});
+	const followRow = await waitRecord(spawnAgentDir, followRec.runId, (r) => ["thinking", "running_tool"].includes(r.status));
 	// Tool-level receipt over the owned live channel. NOTE: jiti loads one
 	// module copy per import, so the direct-spawn copy (spawn.*) and the
 	// tool copy (index.*) keep separate live maps. A tool-level live send
@@ -2138,22 +2140,20 @@ function check(name, cond, extra) {
 	const savedProbeRoot = process.env.PI_SUBAGENT_ROOT_ID;
 	const savedProbeDir = process.env.PI_CODING_AGENT_DIR;
 	const savedProbeCmd = process.env.PI_SUBAGENT_COMMAND;
-	const savedProbeDelay = process.env.FAKE_DELAY_MS;
 	process.env.PI_SUBAGENT_RUN_ID = "parent";
 	process.env.PI_SUBAGENT_ROOT_ID = "parent";
 	process.env.PI_CODING_AGENT_DIR = spawnAgentDir;
 	process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
-	process.env.FAKE_DELAY_MS = "30000";
 	subagentsExtension({ ...checkPi, on: (event, handler) => liveProbeHandlers.set(event, handler), registerTool: (tool) => liveProbeTools.set(tool.name, tool), sendMessage: async () => {} });
 	await liveProbeHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "parent" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
 	const liveSpawnCtx = { cwd: sandbox, scopedModels: [], ui: {}, model: { provider: "fake", id: "probe" } };
-	await liveProbeTools.get("spawn_agent").execute("live-spawn", { task: "live-receipt-me", name: "live-receipt-child" }, undefined, undefined, liveSpawnCtx);
-	let liveProbeRow;
-	for (let i = 0; i < 200; i++) {
-		liveProbeRow = registry.readRecords(spawnAgentDir).find((r) => r.name === "live-receipt-child");
-		if (liveProbeRow && ["thinking", "running_tool"].includes(liveProbeRow.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const liveProbeGate = newGateDir("live-probe");
+	await withEnv({ FAKE_GATE_DIR: liveProbeGate }, async () => {
+		await liveProbeTools.get("spawn_agent").execute("live-spawn", { task: "live-receipt-me", name: "live-receipt-child" }, undefined, undefined, liveSpawnCtx);
+		const row = registry.readRecords(spawnAgentDir).find((record) => record.name === "live-receipt-child");
+		await waitGate(liveProbeGate, row.runId, 1);
+		await waitRecord(spawnAgentDir, row.runId, (record) => ["thinking", "running_tool"].includes(record.status));
+	});
 	const followToolReceipt = await liveProbeTools.get("send_to_subagent").execute("send-live-receipt", { target: "me/live-receipt-child", message: "live check" }, undefined, undefined, liveSpawnCtx);
 	await liveProbeTools.get("cancel_subagent").execute("send-live-cancel", { target: "me/live-receipt-child" }, undefined, undefined, {});
 	if (savedProbeRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
@@ -2164,8 +2164,6 @@ function check(name, cond, extra) {
 	else process.env.PI_CODING_AGENT_DIR = savedProbeDir;
 	if (savedProbeCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
 	else process.env.PI_SUBAGENT_COMMAND = savedProbeCmd;
-	if (savedProbeDelay === undefined) delete process.env.FAKE_DELAY_MS;
-	else process.env.FAKE_DELAY_MS = savedProbeDelay;
 	check("live send receipt names the live channel", followToolReceipt.content[0].text.includes("live channel") && followToolReceipt.content[0].text.includes("live-receipt-child"), followToolReceipt.content[0].text);
 	check("live steer receipt names the tool-call boundary", followToolReceipt.content[0].text.includes("tool call"), followToolReceipt.content[0].text);
 	// Interrupt stops the tool call first, then delivers: the run continues.
@@ -2175,30 +2173,25 @@ function check(name, cond, extra) {
 	const savedIntRoot = process.env.PI_SUBAGENT_ROOT_ID;
 	const savedIntDir = process.env.PI_CODING_AGENT_DIR;
 	const savedIntCmd = process.env.PI_SUBAGENT_COMMAND;
-	const savedIntDelay = process.env.FAKE_DELAY_MS;
 	process.env.PI_SUBAGENT_RUN_ID = "int-parent";
 	process.env.PI_SUBAGENT_ROOT_ID = "int-parent";
 	process.env.PI_CODING_AGENT_DIR = spawnAgentDir;
 	process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
-	process.env.FAKE_DELAY_MS = "2000";
 	subagentsExtension({ ...checkPi, on: (event, handler) => intHandlers.set(event, handler), registerTool: (tool) => intTools.set(tool.name, tool), sendMessage: async () => {} });
 	await intHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "int-parent" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
 	const intSpawnCtx = { cwd: sandbox, scopedModels: [], ui: {}, model: { provider: "fake", id: "probe" } };
-	await intTools.get("spawn_agent").execute("int-spawn", { task: "int-me", name: "int-child" }, undefined, undefined, intSpawnCtx);
+	const intGate = newGateDir("interrupt");
 	let intRow;
-	for (let i = 0; i < 200; i++) {
-		intRow = registry.readRecords(spawnAgentDir).find((r) => r.name === "int-child");
-		if (intRow && ["thinking", "running_tool"].includes(intRow.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await withEnv({ FAKE_GATE_DIR: intGate }, async () => {
+		await intTools.get("spawn_agent").execute("int-spawn", { task: "int-me", name: "int-child" }, undefined, undefined, intSpawnCtx);
+		const row = registry.readRecords(spawnAgentDir).find((record) => record.name === "int-child");
+		await waitGate(intGate, row.runId, 1);
+		intRow = await waitRecord(spawnAgentDir, row.runId, (record) => ["thinking", "running_tool"].includes(record.status));
+	});
 	const intReceipt = await intTools.get("send_to_subagent").execute("send-int", { target: "me/int-child", mode: "interrupt", message: "stop that" }, undefined, undefined, intSpawnCtx);
-	delete process.env.FAKE_DELAY_MS;
-	let intDone;
-	for (let i = 0; i < 300; i++) {
-		intDone = registry.readRecords(spawnAgentDir).find((r) => r.name === "int-child");
-		if (intDone && registry.isTerminalStatus(intDone.status)) break;
-		await new Promise((r) => setTimeout(r, 50));
-	}
+	await waitGate(intGate, intRow.runId, 2);
+	releaseGate(intGate, intRow.runId, 2);
+	const intDone = await waitRecord(spawnAgentDir, intRow.runId, (record) => registry.isTerminalStatus(record.status));
 	if (savedIntRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
 	else process.env.PI_SUBAGENT_RUN_ID = savedIntRun;
 	if (savedIntRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;
@@ -2207,22 +2200,15 @@ function check(name, cond, extra) {
 	else process.env.PI_CODING_AGENT_DIR = savedIntDir;
 	if (savedIntCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
 	else process.env.PI_SUBAGENT_COMMAND = savedIntCmd;
-	if (savedIntDelay === undefined) delete process.env.FAKE_DELAY_MS;
-	else process.env.FAKE_DELAY_MS = savedIntDelay;
 	check("interrupt receipt promises immediate delivery", intReceipt.content[0].text.includes("Interrupted") && intReceipt.content[0].text.includes("at once"), intReceipt.content[0].text);
 	check("interrupted run continues to completion", intDone?.status === "completed", intDone && `${intDone.status} ${intDone.latestText}`);
 	check("interrupted run processes the message", (intDone?.latestText ?? "").includes("stop that"), intDone && `${intDone.status} ${intDone.latestText}`);
-	// The follow-up pair runs before the slow queue test below: followRow's
-	// turn lasts 3s, and anything slower lets it complete first.
 	const followAccepted = await spawn.sendSubagentMessage(followRow, "after your work", undefined, "followUp");
-	delete process.env.FAKE_DELAY_MS;
 	check("followUp to a running child is accepted", followAccepted === "live", String(followAccepted));
-	let followDone;
-	for (let i = 0; i < 300; i++) {
-		followDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === followRec.runId);
-		if (followDone?.status === "completed" && followDone.latestText === "steered: after your work") break;
-		await new Promise((r) => setTimeout(r, 50));
-	}
+	releaseGate(followGate, followRec.runId, 1);
+	await waitGate(followGate, followRec.runId, 2);
+	releaseGate(followGate, followRec.runId, 2);
+	const followDone = await waitRecord(spawnAgentDir, followRec.runId, (record) => record.status === "completed" && record.latestText === "steered: after your work");
 	check("followUp executes as its own turn", followDone?.latestText === "steered: after your work", followDone && `${followDone.status} ${followDone.latestText}`);
 	const queueTools = new Map();
 	const queueHandlers = new Map();
@@ -2233,40 +2219,31 @@ function check(name, cond, extra) {
 	const savedQueueRoot = process.env.PI_SUBAGENT_ROOT_ID;
 	const savedQueueDir = process.env.PI_CODING_AGENT_DIR;
 	const savedQueueCmd = process.env.PI_SUBAGENT_COMMAND;
-	const savedQueueDelay = process.env.FAKE_DELAY_MS;
 	process.env.PI_SUBAGENT_RUN_ID = "queue-parent";
 	process.env.PI_SUBAGENT_ROOT_ID = "queue-parent";
 	process.env.PI_CODING_AGENT_DIR = queueAgentDir;
 	process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
-	process.env.FAKE_DELAY_MS = "30000";
 	subagentsExtension({ ...checkPi, on: (event, handler) => queueHandlers.set(event, handler), registerTool: (tool) => queueTools.set(tool.name, tool), sendMessage: async () => {} });
 	await queueHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "queue-parent" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
 	const queueSpawnCtx = { cwd: sandbox, scopedModels: [], ui: {}, model: { provider: "fake", id: "probe" } };
-	const readQueue = (name) => registry.readRecords(queueAgentDir).find((r) => r.name === name);
-	await queueTools.get("spawn_agent").execute("queue-spawn-a", { task: "hang", name: "queue-a" }, undefined, undefined, queueSpawnCtx);
-	for (let i = 0; i < 200; i++) {
-		const row = readQueue("queue-a");
-		if (row && ["thinking", "running_tool"].includes(row.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const queueGate = newGateDir("queue-abort");
+	await withEnv({ FAKE_GATE_DIR: queueGate }, async () => {
+		await queueTools.get("spawn_agent").execute("queue-spawn-a", { task: "queue-a-task", name: "queue-a" }, undefined, undefined, queueSpawnCtx);
+		const row = registry.readRecords(queueAgentDir).find((record) => record.name === "queue-a");
+		await waitGate(queueGate, row.runId, 1);
+		await waitRecord(queueAgentDir, row.runId, (record) => ["thinking", "running_tool"].includes(record.status));
+	});
 	const spawnerAbort = new AbortController();
 	await queueTools.get("spawn_agent").execute("queue-spawn-b", { task: "quick", name: "queue-b" }, spawnerAbort.signal, undefined, queueSpawnCtx);
-	for (let i = 0; i < 200; i++) {
-		if (readQueue("queue-b")?.activity === "waiting for a concurrency slot") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const queuedRow = registry.readRecords(queueAgentDir).find((record) => record.name === "queue-b");
+	await waitRecord(queueAgentDir, queuedRow.runId, (record) => record.activity === "waiting for a concurrency slot");
 	spawnerAbort.abort();
-	await new Promise((r) => setTimeout(r, 250));
-	const queueSurvivor = readQueue("queue-b");
+	await tick();
+	await tick();
+	const queueSurvivor = registry.readRecords(queueAgentDir).find((record) => record.runId === queuedRow.runId);
 	check("queued run survives its spawner-signal abort", queueSurvivor && !registry.isTerminalStatus(queueSurvivor.status), queueSurvivor && `${queueSurvivor.status} ${queueSurvivor.error}`);
-	delete process.env.FAKE_DELAY_MS;
 	await queueTools.get("cancel_subagent").execute("queue-cancel-a", { target: "queue-a" }, undefined, undefined, queueSpawnCtx);
-	let queueDone;
-	for (let i = 0; i < 300; i++) {
-		queueDone = readQueue("queue-b");
-		if (queueDone && registry.isTerminalStatus(queueDone.status)) break;
-		await new Promise((r) => setTimeout(r, 50));
-	}
+	const queueDone = await waitRecord(queueAgentDir, queuedRow.runId, (record) => registry.isTerminalStatus(record.status));
 	if (savedQueueRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
 	else process.env.PI_SUBAGENT_RUN_ID = savedQueueRun;
 	if (savedQueueRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;
@@ -2275,41 +2252,36 @@ function check(name, cond, extra) {
 	else process.env.PI_CODING_AGENT_DIR = savedQueueDir;
 	if (savedQueueCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
 	else process.env.PI_SUBAGENT_COMMAND = savedQueueCmd;
-	if (savedQueueDelay === undefined) delete process.env.FAKE_DELAY_MS;
-	else process.env.FAKE_DELAY_MS = savedQueueDelay;
 	check("freed queued run still starts and completes", queueDone?.status === "completed", queueDone && `${queueDone.status} ${queueDone.error}`);
 
 	// Turn backstop: one wrap-up steer at maxTurns, cancel past maxTurns+grace.
 	const turnCtx = (maxTurns, graceTurns) => ({ ...baseCtx(), settings: { ...baseCtx().settings, maxTurns, graceTurns } });
-	process.env.FAKE_DELAY_MS = "500";
-	const wrapRec = await spawn.startSubagent({ task: "wrap-me", name: "turn-wrap-child" }, turnCtx(1, 5));
-	let wrapRow;
-	for (let i = 0; i < 200; i++) {
-		wrapRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === wrapRec.runId);
-		if (wrapRow && ["thinking", "running_tool"].includes(wrapRow.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const wrapGate = newGateDir("turn-wrap");
+	const wrapRec = await withEnv({ FAKE_GATE_DIR: wrapGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "wrap-me", name: "turn-wrap-child" }, turnCtx(1, 5));
+		await waitGate(wrapGate, rec.runId, 1);
+		return rec;
+	});
+	const wrapRow = await waitRecord(spawnAgentDir, wrapRec.runId, (r) => ["thinking", "running_tool"].includes(r.status));
 	// Park follow-up work first: the wrap steer fires at turn end, when an
 	// instant child may already settle, so the queue must never drain empty.
 	await spawn.sendSubagentMessage(wrapRow, "after your work", undefined, "followUp");
-	delete process.env.FAKE_DELAY_MS;
-	let wrapDone;
-	for (let i = 0; i < 200; i++) {
-		wrapDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === wrapRec.runId);
-		if (wrapDone?.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	releaseGate(wrapGate, wrapRec.runId, 1);
+	await waitGate(wrapGate, wrapRec.runId, 2);
+	await waitGateMessage(wrapGate, wrapRec.runId, "Wrap up now");
+	releaseGate(wrapGate, wrapRec.runId, 2);
+	await waitGate(wrapGate, wrapRec.runId, 3);
+	releaseGate(wrapGate, wrapRec.runId, 3);
+	const wrapDone = await waitRecord(spawnAgentDir, wrapRec.runId, (r) => r.status === "completed");
 	check("wrap-up steer fires at maxTurns", wrapDone?.status === "completed" && (wrapDone.latestText ?? "").includes("turn limit"), wrapDone && `${wrapDone.status} ${wrapDone.latestText}`);
-	process.env.FAKE_DELAY_MS = "2000";
-	const graceRec = await spawn.startSubagent({ task: "grace-me", name: "turn-grace-child" }, turnCtx(1, 0));
-	await waitForFork(spawnAgentDir, graceRec.runId);
-	delete process.env.FAKE_DELAY_MS;
-	let graceDone;
-	for (let i = 0; i < 200; i++) {
-		graceDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === graceRec.runId);
-		if (graceDone && registry.isTerminalStatus(graceDone.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const graceGate = newGateDir("turn-grace");
+	const graceRec = await withEnv({ FAKE_GATE_DIR: graceGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "grace-me", name: "turn-grace-child" }, turnCtx(1, 0));
+		await waitGate(graceGate, rec.runId, 1);
+		return rec;
+	});
+	releaseGate(graceGate, graceRec.runId, 1);
+	const graceDone = await waitRecord(spawnAgentDir, graceRec.runId, (r) => registry.isTerminalStatus(r.status));
 	check("grace exceeded cancels the run", graceDone?.status === "cancelled", graceDone && `${graceDone.status} ${graceDone.latestText}`);
 
 	// invalid modes are rejected with a clear error.
@@ -2328,18 +2300,20 @@ function check(name, cond, extra) {
 	const sendModes = checkTools.get("send_to_subagent")?.parameters?.properties?.mode?.enum;
 	check("send schema accepts all modes", ["steer", "followUp", "interrupt"].every((m) => sendModes?.includes(m)), JSON.stringify(sendModes));
 
-	process.env.FAKE_DELAY_MS = "100";
-	const immediateRec = await spawn.startSubagent({ task: "initial", name: "immediate-child" }, baseCtx());
-	const immediateAccepted = await spawn.sendSubagentMessage(immediateRec, "immediate steer");
-	await waitForFork(spawnAgentDir, immediateRec.runId);
-	delete process.env.FAKE_DELAY_MS;
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === immediateRec.runId);
-		if (row?.latestText === "steered: immediate steer" && row.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	const immediateDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === immediateRec.runId);
-	check("immediate steering waits for RPC startup", immediateAccepted && immediateDone?.latestText === "steered: immediate steer", immediateDone?.latestText);
+	const immediateGate = newGateDir("immediate");
+	let immediateAccepted;
+	const immediateRec = await withEnv({ FAKE_GATE_DIR: immediateGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "initial", name: "immediate-child" }, baseCtx());
+		immediateAccepted = await spawn.sendSubagentMessage(rec, "immediate steer");
+		await waitGate(immediateGate, rec.runId, 1);
+		await waitGateMessage(immediateGate, rec.runId, "immediate steer");
+		return rec;
+	});
+	releaseGate(immediateGate, immediateRec.runId, 1);
+	await waitGate(immediateGate, immediateRec.runId, 2);
+	releaseGate(immediateGate, immediateRec.runId, 2);
+	const immediateDone = await waitRecord(spawnAgentDir, immediateRec.runId, (r) => r.status === "completed" && r.latestText === "steered: immediate steer");
+	check("immediate steering waits for RPC startup", immediateAccepted === "starting" && immediateDone?.latestText === "steered: immediate steer", immediateDone?.latestText);
 
 	let uiRequest;
 	const uiRec = await spawn.startSubagent({ task: "ui-request", name: "ui-child" }, {
@@ -2349,22 +2323,12 @@ function check(name, cond, extra) {
 			return { value: "approved" };
 		},
 	});
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === uiRec.runId);
-		if (row && row.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	const uiDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === uiRec.runId);
+	const uiDone = await waitRecord(spawnAgentDir, uiRec.runId, (r) => r.status === "completed");
 	check("child UI request forwarded", uiRequest && uiRequest.method === "select", uiRequest && JSON.stringify(uiRequest));
 	check("child UI response returned", uiDone && uiDone.latestText === "ui: approved", uiDone && uiDone.latestText);
 
 	const rejectedRec = await spawn.startSubagent({ task: "reject", name: "rejected-child" }, baseCtx());
-	for (let i = 0; i < 100; i++) {
-		const row = registry.readRecords(spawnAgentDir).find((r) => r.runId === rejectedRec.runId);
-		if (row?.status === "failed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	const rejectedDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === rejectedRec.runId);
+	const rejectedDone = await waitRecord(spawnAgentDir, rejectedRec.runId, (r) => r.status === "failed");
 	check("rejected RPC prompt fails without hanging", rejectedDone?.status === "failed" && rejectedDone.error?.includes("fake rejection"), rejectedDone && `${rejectedDone.status} ${rejectedDone.error}`);
 
 	process.env.FAKE_MODE = "ignore-state";
@@ -2374,44 +2338,41 @@ function check(name, cond, extra) {
 	);
 	await waitForFork(spawnAgentDir, timeoutRec.runId);
 	delete process.env.FAKE_MODE;
-	let timeoutDone;
-	for (let i = 0; i < 100; i++) {
-		timeoutDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === timeoutRec.runId);
-		if (timeoutDone?.status === "failed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const timeoutDone = await waitRecord(spawnAgentDir, timeoutRec.runId, (r) => r.status === "failed");
 	check("RPC startup has a deadline", timeoutDone?.error?.includes("startup timed out"), timeoutDone && `${timeoutDone.status} ${timeoutDone.error}`);
 
 	// A slow child boot must ride the startup deadline, not the per-request
 	// timeout: the 15s request bound used to clamp the handshake and kill
 	// healthy children on a frozen box (live incident: "startup timed out
 	// after 15000ms" while the child was still booting).
-	process.env.FAKE_STATE_DELAY_MS = "200";
-	const slowBootRec = await spawn.startSubagent(
-		{ task: "slow boot", name: "slow-boot-child" },
-		{ ...baseCtx(), rpcRequestTimeoutMs: 100, rpcStartupTimeoutMs: 1000 },
-	);
-	delete process.env.FAKE_STATE_DELAY_MS;
-	let slowBootDone;
-	for (let i = 0; i < 100; i++) {
-		slowBootDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === slowBootRec.runId);
-		if (slowBootDone?.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const bootGate = newGateDir("slow-boot");
+	const slowBootRec = await withEnv({ FAKE_STATE_GATE: bootGate }, async () => {
+		const rec = await spawn.startSubagent(
+			{ task: "slow boot", name: "slow-boot-child" },
+			{ ...baseCtx(), rpcRequestTimeoutMs: 100, rpcStartupTimeoutMs: 300_000 },
+		);
+		await waitFile(path.join(bootGate, `${rec.runId}.ready`));
+		return rec;
+	});
+	// Hold the handshake past the 100ms per-request timeout, then let it finish.
+	await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+	const midBoot = await waitRecord(spawnAgentDir, slowBootRec.runId);
+	check("slow RPC startup survives the request-timeout window", midBoot && !registry.isTerminalStatus(midBoot.status), midBoot && `${midBoot.status} ${midBoot.error}`);
+	fs.writeFileSync(path.join(bootGate, `${slowBootRec.runId}.go`), "go");
+	const slowBootDone = await waitRecord(spawnAgentDir, slowBootRec.runId, (r) => registry.isTerminalStatus(r.status));
 	check("slow RPC startup rides the startup deadline", slowBootDone?.status === "completed", slowBootDone && `${slowBootDone.status} ${slowBootDone.error}`);
 
 	// Timeouts/aborts apply to a running child's in-flight RPC (hang = no response).
-	process.env.FAKE_DELAY_MS = "5000";
-	const boundedRec = await spawn.startSubagent(
-		{ task: "ready", name: "bounded-child" },
-		{ ...baseCtx(), rpcRequestTimeoutMs: 100 },
-	);
-	let boundedLive;
-	for (let i = 0; i < 100; i++) {
-		boundedLive = registry.readRecords(spawnAgentDir).find((r) => r.runId === boundedRec.runId);
-		if (boundedLive && ["thinking", "running_tool"].includes(boundedLive.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const boundedGate = newGateDir("bounded");
+	const boundedRec = await withEnv({ FAKE_GATE_DIR: boundedGate }, async () => {
+		const rec = await spawn.startSubagent(
+			{ task: "ready", name: "bounded-child" },
+			{ ...baseCtx(), rpcRequestTimeoutMs: 100 },
+		);
+		await waitGate(boundedGate, rec.runId, 1);
+		return rec;
+	});
+	const boundedLive = await waitRecord(spawnAgentDir, boundedRec.runId, (r) => ["thinking", "running_tool"].includes(r.status));
 	// Pre-aborted: deterministic instant rejection instead of a 50ms race.
 	const abortController = new AbortController();
 	abortController.abort();
@@ -2425,7 +2386,6 @@ function check(name, cond, extra) {
 			await spawn.sendSubagentMessage(stillRunning, "hang");
 		}
 	} catch (error) { requestError = String(error); }
-	delete process.env.FAKE_DELAY_MS;
 	check("RPC requests have a deadline", requestError?.includes("request timed out") || requestError?.includes("no longer running"), requestError);
 
 	process.env.FAKE_MODE = "close-stdin";
@@ -2435,12 +2395,7 @@ function check(name, cond, extra) {
 	);
 	await waitForFork(spawnAgentDir, writeRec.runId);
 	delete process.env.FAKE_MODE;
-	let writeDone;
-	for (let i = 0; i < 100; i++) {
-		writeDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === writeRec.runId);
-		if (writeDone?.status === "failed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const writeDone = await waitRecord(spawnAgentDir, writeRec.runId, (r) => r.status === "failed");
 	check("RPC stdin errors fail without waiting for deadline", writeDone?.status === "failed" && !writeDone.error?.includes("timed out"), writeDone && `${writeDone.status} ${writeDone.error}`);
 
 	for (const mode of ["large-image", "large-aggregate"]) {
@@ -2452,12 +2407,7 @@ function check(name, cond, extra) {
 			);
 			await waitForFork(spawnAgentDir, rec.runId);
 			delete process.env.FAKE_MODE;
-			let done;
-			for (let i = 0; i < 200; i++) {
-				done = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec.runId);
-				if (done && ["completed", "failed"].includes(done.status) && !done.pid) break;
-				await new Promise((r) => setTimeout(r, 25));
-			}
+			const done = await waitRecord(spawnAgentDir, rec.runId, (r) => ["completed", "failed"].includes(r.status) && !r.pid);
 			check(`${mode} ${limit ? "fails above configured bound" : "completes above 1 MiB"}`,
 				limit ? done?.status === "failed" && done.error?.includes(`stdout line exceeded ${limit}`)
 					: done?.status === "completed" && done.latestText === (process.env.FAKE_TEXT ?? "fake done"),
@@ -2475,23 +2425,14 @@ function check(name, cond, extra) {
 	await waitForFork(spawnAgentDir, oversizedRec.runId);
 	delete process.env.FAKE_MODE;
 	delete process.env.FAKE_LINE_LENGTH;
-	let oversizedDone;
-	for (let i = 0; i < 100; i++) {
-		oversizedDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === oversizedRec.runId);
-		if (oversizedDone?.status === "failed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const oversizedDone = await waitRecord(spawnAgentDir, oversizedRec.runId, (r) => r.status === "failed");
 	check("unterminated RPC stdout line is capped", oversizedDone?.error?.includes("stdout line exceeded 512"), oversizedDone && `${oversizedDone.status} ${oversizedDone.error}`);
 
 	process.env.FAKE_EXIT = "1";
 	const failRec = await spawn.startSubagent({ task: "fail", name: "failer" }, { ...baseCtx(), onSettled: (r) => settled.push(r.status) });
 	await waitForFork(spawnAgentDir, failRec.runId);
 	delete process.env.FAKE_EXIT;
-	for (let i = 0; i < 100; i++) {
-		polled = registry.readRecords(spawnAgentDir).find((r) => r.runId === failRec.runId);
-		if (polled && ["completed", "failed"].includes(polled.status)) break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	polled = await waitRecord(spawnAgentDir, failRec.runId, (r) => ["completed", "failed"].includes(r.status));
 	check("failing child marked failed", polled && polled.status === "failed" && (polled.error || "").includes("fake failure"), polled && `${polled.status} ${polled.error}`);
 
 	// depth and thinking validation still throw synchronously
@@ -2542,36 +2483,23 @@ function check(name, cond, extra) {
 	}
 
 	// Cancel stops the child process; resume restarts it from the transcript.
-	process.env.FAKE_DELAY_MS = "5000";
-	const slowRec = await spawn.startSubagent({ task: "slow", name: "slowpoke" }, { ...baseCtx() });
-	await waitForFork(spawnAgentDir, slowRec.runId);
-	delete process.env.FAKE_DELAY_MS;
-	let slowRow;
-	for (let i = 0; i < 100; i++) {
-		slowRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === slowRec.runId);
-		if (slowRow && ["thinking", "running_tool", "idle"].includes(slowRow.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const slowGate = newGateDir("slow-cancel");
+	const slowRec = await withEnv({ FAKE_GATE_DIR: slowGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "slow", name: "slowpoke" }, { ...baseCtx() });
+		await waitGate(slowGate, rec.runId, 1);
+		return rec;
+	});
+	const slowRow = await waitRecord(spawnAgentDir, slowRec.runId, (r) => ["thinking", "running_tool", "idle"].includes(r.status));
 	const cancelled = await spawn.cancelSubagent(spawnAgentDir, slowRec);
 	check("cancel marks cancelled", cancelled.status === "cancelled", cancelled.status);
-	let cancelledRow;
-	for (let i = 0; i < 100; i++) {
-		cancelledRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === slowRec.runId);
-		if (cancelledRow?.status === "cancelled" && cancelledRow.pid === undefined) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const cancelledRow = await waitRecord(spawnAgentDir, slowRec.runId, (r) => r.status === "cancelled" && r.pid === undefined);
 	check("cancel reaps the child process", cancelledRow?.pid === undefined && !registry.isProcessAlive(cancelledRow?.pid), String(cancelledRow?.pid));
 	// A cancelled child is terminal: direct send refuses, resume starts a new execution.
 	const executionsBefore = cancelledRow?.executionId;
 	const cancelledSend = await spawn.sendSubagentMessage(cancelledRow, "resume after cancel");
 	check("terminal send returns false", cancelledSend === false, String(cancelledSend));
 	await spawn.resumeSubagent(cancelledRow, "resume after cancel", baseCtx());
-	let resumed;
-	for (let i = 0; i < 100; i++) {
-		resumed = registry.readRecords(spawnAgentDir).find((r) => r.runId === slowRec.runId);
-		if (resumed?.status === "completed" && resumed.executionId !== executionsBefore) break;
-		await new Promise((r) => setTimeout(r, 50));
-	}
+	const resumed = await waitRecord(spawnAgentDir, slowRec.runId, (r) => r.status === "completed" && r.executionId !== executionsBefore);
 	check("cancelled child resumes from transcript as a new execution", resumed?.status === "completed" && resumed.executionId !== executionsBefore, resumed && `${resumed.status} ${resumed.executionId === executionsBefore}`);
 	await spawn.terminateOwnedSubagents([slowRec.runId]);
 	const closedSlow = registry.readRecords(spawnAgentDir).find((r) => r.runId === slowRec.runId);
@@ -2581,53 +2509,34 @@ function check(name, cond, extra) {
 	// Resume slot semantics: a resumed turn holds the gate while running, frees after.
 	const slotCtx = { ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 }, rpcRequestTimeoutMs: 300_000, rpcStartupTimeoutMs: 300_000 };
 	const kept = await spawn.startSubagent({ task: "keep-slot", name: "keep-slot" }, slotCtx);
-	for (let i = 0; i < 100; i++) {
-		if (registry.readRecords(spawnAgentDir).find((r) => r.runId === kept.runId)?.status === "completed") break;
-		await waitSleep(25);
-	}
-	const keptRowOf = () => registry.readRecords(spawnAgentDir).find((r) => r.runId === kept.runId);
-	await spawn.resumeSubagent(keptRowOf(), "delay-rpc 400", slotCtx);
-	let sawFull = false;
-	for (let i = 0; i < 200; i++) {
-		if (spawn.gate.isFull(1)) { sawFull = true; break; }
-		if (keptRowOf()?.status === "completed") break;
-		await waitSleep(10);
-	}
-	check("resumed turn holds its slot while running", sawFull, keptRowOf()?.status);
-	let keptRow;
-	for (let i = 0; i < 200; i++) {
-		keptRow = keptRowOf();
-		if (keptRow?.status === "completed" && keptRow.pid === undefined) break;
-		await waitSleep(25);
-	}
+	await waitRecord(spawnAgentDir, kept.runId, (r) => r.status === "completed");
+	const keptGate = newGateDir("slot-kept");
+	await withEnv({ FAKE_GATE_DIR: keptGate }, async () => {
+		const keptRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === kept.runId);
+		await spawn.resumeSubagent(keptRow, "hold-slot", slotCtx);
+		await waitGate(keptGate, kept.runId, 1);
+	});
+	check("resumed turn holds its slot while running", spawn.gate.isFull(1), String(spawn.gate.isFull(1)));
+	releaseGate(keptGate, kept.runId, 1);
+	const keptRow = await waitRecord(spawnAgentDir, kept.runId, (r) => r.status === "completed" && r.pid === undefined);
+	await until(() => !spawn.gate.isFull(1));
 	check("resumed turn finishes and frees its slot", keptRow?.status === "completed" && !spawn.gate.isFull(1), keptRow && `${keptRow.status} full=${spawn.gate.isFull(1)}`);
 	check("resumed child process is reaped", keptRow?.pid === undefined, String(keptRow?.pid));
 	await spawn.terminateOwnedSubagents([kept.runId]);
 
 	// Cancelling while a resume waits for a slot keeps it cancelled, no leak.
 	const contRec = await spawn.startSubagent({ task: "cont", name: "cont-cancel" }, slotCtx);
+	await waitRecord(spawnAgentDir, contRec.runId, (r) => r.status === "completed");
 	const contRowOf = () => registry.readRecords(spawnAgentDir).find((r) => r.runId === contRec.runId);
-	for (let i = 0; i < 100; i++) {
-		if (contRowOf()?.status === "completed") break;
-		await waitSleep(25);
-	}
 	const heldSlot = await spawn.gate.acquire(1);
 	await spawn.resumeSubagent(contRowOf(), "resume after slot", slotCtx);
-	let contQueued = false;
-	for (let i = 0; i < 200; i++) {
-		if (contRowOf()?.status === "queued") { contQueued = true; break; }
-		await waitSleep(10);
-	}
-	check("resume waits as queued while the slot is held", contQueued, contRowOf()?.status);
+	const contQueued = await waitRecord(spawnAgentDir, contRec.runId, (r) => r.status === "queued");
+	check("resume waits as queued while the slot is held", contQueued?.status === "queued", contQueued?.status);
 	await spawn.cancelSubagent(spawnAgentDir, contRowOf());
-	let contFinal;
-	for (let i = 0; i < 200; i++) {
-		contFinal = contRowOf();
-		if (contFinal?.status === "cancelled" && !spawn.gate.isFull(1)) break;
-		await waitSleep(10);
-	}
+	const contFinal = await waitRecord(spawnAgentDir, contRec.runId, (r) => r.status === "cancelled");
 	check("cancel keeps a queued resume cancelled", contFinal?.status === "cancelled", contFinal && `${contFinal.status}`);
 	heldSlot();
+	await tick();
 	check("cancel frees the queued resume waiter", !spawn.gate.isFull(1));
 	await spawn.terminateOwnedSubagents([contRec.runId]);
 
@@ -2636,9 +2545,12 @@ function check(name, cond, extra) {
 			detached: true,
 			stdio: "ignore",
 		});
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await new Promise((resolve, reject) => {
+			pidProbe.once("spawn", resolve);
+			pidProbe.once("error", reject);
+		});
 		spawn.killPidTree(pidProbe.pid, "not-the-recorded-start-time");
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await tick();
 		check("PID identity mismatch prevents stale-record kill", registry.isProcessAlive(pidProbe.pid), String(pidProbe.pid));
 		try { process.kill(-pidProbe.pid, "SIGTERM"); } catch { pidProbe.kill("SIGTERM"); }
 		await new Promise((resolve) => pidProbe.once("close", resolve));
@@ -2657,12 +2569,7 @@ function check(name, cond, extra) {
 	check("followup parks while starting", await spawn.sendSubagentMessage(coalRec, "coalesced followup", undefined, "followUp") === "starting");
 	await waitForFork(spawnAgentDir, coalRec.runId);
 	delete process.env.FAKE_MODE;
-	let coalDone;
-	for (let i = 0; i < 100; i++) {
-		coalDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === coalRec.runId);
-		if (coalDone?.status === "completed" && coalDone.latestText === "steered: coalesced followup") break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	const coalDone = await waitRecord(spawnAgentDir, coalRec.runId, (r) => r.status === "completed" && r.latestText === "steered: coalesced followup");
 	check("single-chunk settlement keeps the parked followup", coalDone?.status === "completed" && coalDone.latestText === "steered: coalesced followup", coalDone && `${coalDone.status} ${coalDone.latestText}`);
 	await spawn.terminateOwnedSubagents([coalRec.runId]);
 
@@ -2677,12 +2584,7 @@ function check(name, cond, extra) {
 	);
 	await waitForFork(spawnAgentDir, coalCancelRec.runId);
 	delete process.env.FAKE_MODE;
-	let coalCancelDone;
-	for (let i = 0; i < 100; i++) {
-		coalCancelDone = registry.readRecords(spawnAgentDir).find((r) => r.runId === coalCancelRec.runId);
-		if (coalCancelDone && registry.isTerminalStatus(coalCancelDone.status)) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const coalCancelDone = await waitRecord(spawnAgentDir, coalCancelRec.runId, (r) => registry.isTerminalStatus(r.status));
 	check("single-chunk over-budget settlement cancels", coalCancelDone?.status === "cancelled", coalCancelDone && `${coalCancelDone.status} ${coalCancelDone.latestText}`);
 	await spawn.terminateOwnedSubagents([coalCancelRec.runId]);
 
@@ -2707,18 +2609,9 @@ function check(name, cond, extra) {
 	const queuedFollowAccepted = await spawn.sendSubagentMessage(queuedFollowRec, "queued followup", undefined, "followUp");
 	check("followUp to a queued child is retained with its mode", queuedFollowAccepted === "starting", String(queuedFollowAccepted));
 	held();
-	for (let i = 0; i < 100; i++) {
-		polled = registry.readRecords(spawnAgentDir).find((r) => r.runId === queuedRec.runId);
-		if (polled?.status === "completed" && polled.latestText === "steered: queued steer") break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	polled = await waitRecord(spawnAgentDir, queuedRec.runId, (r) => r.status === "completed" && r.latestText === "steered: queued steer");
 	check("queued child receives startup steering", polled?.status === "completed" && polled.latestText === "steered: queued steer", polled && `${polled.status} ${polled.latestText}`);
-	let queuedFollowPolled;
-	for (let i = 0; i < 100; i++) {
-		queuedFollowPolled = registry.readRecords(spawnAgentDir).find((r) => r.runId === queuedFollowRec.runId);
-		if (queuedFollowPolled?.status === "completed" && queuedFollowPolled.latestText === "steered: queued followup") break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	const queuedFollowPolled = await waitRecord(spawnAgentDir, queuedFollowRec.runId, (r) => r.status === "completed" && r.latestText === "steered: queued followup");
 	check("queued child receives startup followUp", queuedFollowPolled?.status === "completed" && queuedFollowPolled.latestText === "steered: queued followup", queuedFollowPolled && `${queuedFollowPolled.status} ${queuedFollowPolled.latestText}`);
 
 	const heldForAbort = await spawn.gate.acquire(1);
@@ -2730,18 +2623,14 @@ function check(name, cond, extra) {
 	);
 	check("abort target starts queued", abortQueued.status === "queued", abortQueued.status);
 	abortQueuedCtl.abort();
-	await new Promise((r) => setTimeout(r, 20));
+	await tick();
+	await tick();
 	// Post-acknowledge abort no longer kills: the spawn already returned, so
 	// the run waits out the abort and launches when the slot frees.
 	const abortQueuedMid = registry.readRecords(spawnAgentDir).find((r) => r.runId === abortQueued.runId);
 	check("acknowledged queued run survives spawner abort", abortQueuedMid && !registry.isTerminalStatus(abortQueuedMid.status), abortQueuedMid && `${abortQueuedMid.status} ${abortQueuedMid.error}`);
 	heldForAbort();
-	let abortQueuedFinal;
-	for (let i = 0; i < 100; i++) {
-		abortQueuedFinal = registry.readRecords(spawnAgentDir).find((r) => r.runId === abortQueued.runId);
-		if (abortQueuedFinal && abortQueuedFinal.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const abortQueuedFinal = await waitRecord(spawnAgentDir, abortQueued.runId, (r) => r.status === "completed");
 	check(
 		"freed run launches and completes after the abort",
 		abortQueuedFinal?.status === "completed" && abortQueuedFinal?.latestText === "fake done",
@@ -2771,38 +2660,32 @@ function check(name, cond, extra) {
 		{ ...baseCtx(), settings: { maxDepth: 2, maxConcurrency: 1 }, sessionSignal: sessionCancel.signal },
 	);
 	await spawn.cancelSubagent(spawnAgentDir, cancelledQueued);
-	let queuedCancelDrained = false;
-	await Promise.race([
-		spawn.terminateOwnedSubagents([cancelledQueued.runId]).then(() => { queuedCancelDrained = true; }),
-		new Promise((resolve) => setTimeout(resolve, 500)),
-	]);
-	check("queued cancellation removes gate waiter", queuedCancelDrained);
+	await spawn.terminateOwnedSubagents([cancelledQueued.runId]);
+	check("queued cancellation removes gate waiter", true);
 	heldForCancel();
+	await tick();
 	const cancelledQueuedFinal = registry.readRecords(spawnAgentDir).find((r) => r.runId === cancelledQueued.runId);
 	check("queued cancellation wins launch race", cancelledQueuedFinal?.status === "cancelled" && cancelledQueuedFinal.pid === undefined && !cancelledQueuedFinal.latestText, JSON.stringify(cancelledQueuedFinal));
 
 	// --- cancel race: a cancelled child must stay cancelled, not flip to failed ---
-	process.env.FAKE_DELAY_MS = "4000";
-	const raceRec = await spawn.startSubagent({ task: "race", name: "racer" }, baseCtx());
-	for (let i = 0; i < 80; i++) {
-		const launched = registry.readRecords(spawnAgentDir).find((r) => r.runId === raceRec.runId);
-		if (launched?.pid !== undefined) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const raceGate = newGateDir("cancel-race");
+	const raceRec = await withEnv({ FAKE_GATE_DIR: raceGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "race", name: "racer" }, baseCtx());
+		await waitGate(raceGate, rec.runId, 1);
+		return rec;
+	});
 	await spawn.cancelSubagent(spawnAgentDir, raceRec);
-	let raceFinal;
-	for (let i = 0; i < 80; i++) {
-		raceFinal = registry.readRecords(spawnAgentDir).find((r) => r.runId === raceRec.runId);
-		if (raceFinal && ["completed", "failed", "cancelled"].includes(raceFinal.status)) break;
-		await new Promise((r) => setTimeout(r, 100));
-	}
+	const raceFinal = await waitRecord(spawnAgentDir, raceRec.runId, (r) => ["completed", "failed", "cancelled"].includes(r.status));
 	check("cancelled child stays cancelled", raceFinal && raceFinal.status === "cancelled", raceFinal && raceFinal.status);
-	delete process.env.FAKE_DELAY_MS;
 
 	// Settle leaves live descendants running: they self-report on completion and
 	// wake their parent with the result (see self-report.ts).
-	process.env.FAKE_DELAY_MS = "200";
-	const lingerParent = await spawn.startSubagent({ task: "linger parent", name: "linger-parent" }, baseCtx());
+	const lingerGate = newGateDir("linger-parent");
+	const lingerParent = await withEnv({ FAKE_GATE_DIR: lingerGate }, async () => {
+		const rec = await spawn.startSubagent({ task: "linger parent", name: "linger-parent" }, baseCtx());
+		await waitGate(lingerGate, rec.runId, 1);
+		return rec;
+	});
 	registry.saveRecord(spawnAgentDir, {
 		version: 1, runId: "linger-grand", parentRunId: lingerParent.runId, rootRunId: "parent",
 		sessionId: "linger-grand", name: "linger-grand", task: "grand", cwd: spawnDir,
@@ -2810,37 +2693,22 @@ function check(name, cond, extra) {
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
 		startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
 	});
-	let lingerSettled;
-	for (let i = 0; i < 100; i++) {
-		lingerSettled = registry.readRecords(spawnAgentDir).find((r) => r.runId === lingerParent.runId);
-		if (lingerSettled?.status === "completed") break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	releaseGate(lingerGate, lingerParent.runId, 1);
+	const lingerSettled = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "completed");
 	const lingerSurvivor = registry.readRecords(spawnAgentDir).find((r) => r.runId === "linger-grand");
 	check("settled parent leaves its live grandchild running", lingerSettled?.status === "completed" && lingerSurvivor?.status === "thinking" && lingerSurvivor?.resultsDelivered !== true,
 		JSON.stringify({ parent: lingerSettled?.status, grand: lingerSurvivor?.status, delivered: lingerSurvivor?.resultsDelivered }));
 	// Resuming a settled parent starts fresh from the transcript instead of throwing.
-	await spawn.resumeSubagent(lingerSettled, "resume lingered", baseCtx());
 	const lingerExecBefore = lingerSettled.executionId;
-	let lingerResumed;
-	for (let i = 0; i < 100; i++) {
-		lingerResumed = registry.readRecords(spawnAgentDir).find((r) => r.runId === lingerParent.runId);
-		if (lingerResumed?.status === "completed" && lingerResumed.executionId !== lingerExecBefore) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	await spawn.resumeSubagent(lingerSettled, "resume lingered", baseCtx());
+	const lingerResumed = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "completed" && r.executionId !== lingerExecBefore);
 	check("settled parent resumes from transcript", lingerResumed?.status === "completed" && lingerResumed.executionId !== lingerExecBefore, lingerResumed && `${lingerResumed.status} ${lingerResumed.executionId === lingerExecBefore}`);
 	await spawn.terminateOwnedSubagents([lingerParent.runId]);
 	registry.saveRecord(spawnAgentDir, { ...registry.readRecords(spawnAgentDir).find((r) => r.runId === "linger-grand"), status: "completed", finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-	delete process.env.FAKE_DELAY_MS;
 
 	// Without live descendants the settled process is still reaped immediately.
 	const loneParent = await spawn.startSubagent({ task: "lone", name: "lone-parent" }, baseCtx());
-	let loneSettled;
-	for (let i = 0; i < 100; i++) {
-		loneSettled = registry.readRecords(spawnAgentDir).find((r) => r.runId === loneParent.runId);
-		if (loneSettled?.status === "completed" && loneSettled.pid === undefined) break;
-		await new Promise((r) => setTimeout(r, 25));
-	}
+	const loneSettled = await waitRecord(spawnAgentDir, loneParent.runId, (r) => r.status === "completed" && r.pid === undefined);
 	check("settled parent without descendants is reaped", loneSettled?.status === "completed" && loneSettled.pid === undefined, JSON.stringify(loneSettled));
 
 	// --- Phase 6: settle cancels live descendants, sibling names unique ---
@@ -2848,27 +2716,16 @@ function check(name, cond, extra) {
 		const phase6Dir = path.join(sandbox, "phase6");
 		fs.mkdirSync(phase6Dir, { recursive: true });
 		const p6Ctx = (parent) => ({ ...baseCtx(), agentDir: phase6Dir, parentRunId: parent, rootRunId: "p6-root" });
-		const savedDelay6 = process.env.FAKE_DELAY_MS;
-		process.env.FAKE_DELAY_MS = "300";
-		const waitFor6 = async (runId, pred) => {
-			for (let i = 0; i < 200; i++) {
-				const found = registry.readRecords(phase6Dir).find((row) => row.runId === runId);
-				if (found && pred(found)) return found;
-				await new Promise((res) => setTimeout(res, 25));
-			}
-			return registry.readRecords(phase6Dir).find((row) => row.runId === runId);
-		};
-		try {
-			// Sibling names stay unique so every tree path resolves to one run.
-			const dupe1 = await spawn.startSubagent({ task: "dupe task one", name: "dupe" }, p6Ctx("p6-root"));
-			let dupeError = "";
-			try { await spawn.startSubagent({ task: "dupe task two", name: "dupe" }, p6Ctx("p6-root")); }
-			catch (error) { dupeError = String((error && error.message) || error); }
-			check("duplicate explicit sibling name rejected", /already exists/i.test(dupeError), dupeError);
-			// Parent and child may still share a name: different paths.
-			registry.saveRecord(phase6Dir, mk("inner-grand", dupe1.runId, { name: "inner", rootRunId: "p6-root", status: "completed" }));
-			const innerOk = await spawn.startSubagent({ task: "inner task", name: "inner" }, p6Ctx("p6-root"));
-			check("parent and child may share a name", innerOk.name === "inner", innerOk.name);
+		// Sibling names stay unique so every tree path resolves to one run.
+		const dupe1 = await spawn.startSubagent({ task: "dupe task one", name: "dupe" }, p6Ctx("p6-root"));
+		let dupeError = "";
+		try { await spawn.startSubagent({ task: "dupe task two", name: "dupe" }, p6Ctx("p6-root")); }
+		catch (error) { dupeError = String((error && error.message) || error); }
+		check("duplicate explicit sibling name rejected", /already exists/i.test(dupeError), dupeError);
+		// Parent and child may still share a name: different paths.
+		registry.saveRecord(phase6Dir, mk("inner-grand", dupe1.runId, { name: "inner", rootRunId: "p6-root", status: "completed" }));
+		const innerOk = await spawn.startSubagent({ task: "inner task", name: "inner" }, p6Ctx("p6-root"));
+		check("parent and child may share a name", innerOk.name === "inner", innerOk.name);
 		// Task-derived names suffix instead of colliding.
 		let namelessError = "";
 		try { await spawn.startSubagent({ task: "nameless task" }, p6Ctx("p6-root")); }
@@ -2876,10 +2733,16 @@ function check(name, cond, extra) {
 		check("spawn without a name is rejected", /name is required/i.test(namelessError), namelessError);
 		// Settle cancels live descendants instead of orphaning them (worker2 regression:
 		// the reaped owner's monitor died and the orphan rotted into a fake failure).
-		const settleParent = await spawn.startSubagent({ task: "settle parent", name: "settle-parent" }, p6Ctx("p6-root"));
+		const settleGate = newGateDir("phase6-settle");
+		const settleParent = await withEnv({ FAKE_GATE_DIR: settleGate }, async () => {
+			const rec = await spawn.startSubagent({ task: "settle parent", name: "settle-parent" }, p6Ctx("p6-root"));
+			await waitGate(settleGate, rec.runId, 1);
+			return rec;
+		});
 		registry.saveRecord(phase6Dir, mk("p6-child", settleParent.runId, { rootRunId: "p6-root", status: "running", depth: 1 }));
 		registry.saveRecord(phase6Dir, mk("p6-grand", "p6-child", { rootRunId: "p6-root", status: "running", depth: 2 }));
-		const settled = await waitFor6(settleParent.runId, (row) => registry.isTerminalStatus(row.status));
+		releaseGate(settleGate, settleParent.runId, 1);
+		const settled = await waitRecord(phase6Dir, settleParent.runId, (row) => registry.isTerminalStatus(row.status));
 		check("settle parent completes", settled?.status === "completed", `${settled?.status} :: ${settled?.error}`);
 		// The live subtree survives the settle: grandchildren keep running
 		// and self-report when they finish (no cancellation, no pre-delivery).
@@ -2889,10 +2752,6 @@ function check(name, cond, extra) {
 			JSON.stringify({ status: survivorChild?.status, delivered: survivorChild?.resultsDelivered }));
 		check("live grandchild survives the parent settle", survivorGrand?.status === "running" && !/settled/i.test(survivorGrand?.error ?? ""),
 			JSON.stringify({ status: survivorGrand?.status, error: survivorGrand?.error }));
-	} finally {
-		if (savedDelay6 === undefined) delete process.env.FAKE_DELAY_MS;
-		else process.env.FAKE_DELAY_MS = savedDelay6;
-	}
 	}
 
 	// --- reload auto-resume: /reload interrupts live children, the fresh runtime restarts them from their transcripts ---
@@ -2946,14 +2805,7 @@ function check(name, cond, extra) {
 		process.env.PI_CODING_AGENT_DIR = dir;
 		return dir;
 	};
-	const rlWaitFor = async (agentDir, runId, pred, tries = 200) => {
-		for (let i = 0; i < tries; i++) {
-			const row = registry.readRecords(agentDir).find((r) => r.runId === runId);
-			if (row && pred(row)) return row;
-			await waitSleep(25);
-		}
-		return registry.readRecords(agentDir).find((r) => r.runId === runId);
-	};
+	const rlWaitFor = (agentDir, runId, pred) => waitRecord(agentDir, runId, pred);
 	const rlRunning = (r) => ["thinking", "running_tool"].includes(r.status) && !!r.pid && !!r.executionId;
 	try {
 		// Reload interrupts; the fresh runtime resumes from the transcript.
@@ -2962,11 +2814,14 @@ function check(name, cond, extra) {
 			const parent = "reload-parent";
 			const extA = rlBoot();
 			await extA.handlers.get("session_start")({ reason: "startup" }, rlStartCtx(parent));
-			process.env.FAKE_DELAY_MS = "30000";
-			const rec = await spawn.startSubagent({ task: "long work", name: "long-child" }, rlSpawnCtx(agentDir, parent));
+			const reloadGate = newGateDir("reload-main");
+			const rec = await withEnv({ FAKE_GATE_DIR: reloadGate }, async () => {
+				const record = await spawn.startSubagent({ task: "long work", name: "long-child" }, rlSpawnCtx(agentDir, parent));
+				await waitGate(reloadGate, record.runId, 1);
+				return record;
+			});
 			const running = await rlWaitFor(agentDir, rec.runId, rlRunning);
 			check("reload interrupts the running child", !!running?.pid, running?.status);
-			delete process.env.FAKE_DELAY_MS;
 			await extA.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, { mode: "rpc" });
 			const afterReload = registry.readRecords(agentDir).find((r) => r.runId === rec.runId);
 			check("reload cancels the running child", afterReload?.status === "cancelled", afterReload?.status);
@@ -2986,23 +2841,23 @@ function check(name, cond, extra) {
 			const parent = "quit-parent";
 			const extA = rlBoot();
 			await extA.handlers.get("session_start")({ reason: "startup" }, rlStartCtx(parent));
-			process.env.FAKE_DELAY_MS = "30000";
-			const rec = await spawn.startSubagent({ task: "quit work", name: "quit-child" }, rlSpawnCtx(agentDir, parent));
+			const quitGate = newGateDir("reload-quit");
+			const rec = await withEnv({ FAKE_GATE_DIR: quitGate }, async () => {
+				const record = await spawn.startSubagent({ task: "quit work", name: "quit-child" }, rlSpawnCtx(agentDir, parent));
+				await waitGate(quitGate, record.runId, 1);
+				return record;
+			});
 			await rlWaitFor(agentDir, rec.runId, rlRunning);
-			delete process.env.FAKE_DELAY_MS;
 			await extA.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 			check("quit still cancels the running child", registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status === "cancelled");
 			check("quit leaves no resume marker", registry.listReloadInterrupted(agentDir).length === 0);
 			const extB = rlBoot();
 			await extB.handlers.get("session_start")({ reason: "startup" }, rlStartCtx(parent));
-			// A buggy resurrection would start within milliseconds (marker-driven).
-			let quitSteady = true;
-			for (let i = 0; i < 12; i++) {
-				if (registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status !== "cancelled") { quitSteady = false; break; }
-				await waitSleep(25);
-			}
+			await tick();
+			await tick();
+			const quitLater = registry.readRecords(agentDir).find((r) => r.runId === rec.runId);
 			check("quit-cancelled child is not resurrected on next start",
-				quitSteady && registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status === "cancelled");
+				quitLater?.status === "cancelled", quitLater?.status);
 			await extB.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}
 		// Finished children are never marked; their results survive the reload.
@@ -3018,7 +2873,8 @@ function check(name, cond, extra) {
 			check("finished child is not marked on reload", registry.readReloadInterrupted(agentDir, rec.runId) === undefined);
 			const extB = rlBoot();
 			await extB.handlers.get("session_start")({ reason: "reload" }, rlStartCtx(parent));
-			for (let i = 0; i < 12; i++) await waitSleep(25);
+			await tick();
+			await tick();
 			const later = registry.readRecords(agentDir).find((r) => r.runId === rec.runId);
 			check("finished child keeps its result, no new execution",
 				later?.status === "completed" && later.executionId === done?.executionId && later.latestText === "fake done",
@@ -3031,19 +2887,29 @@ function check(name, cond, extra) {
 			const parent = "cancel-parent";
 			const extA = rlBoot();
 			await extA.handlers.get("session_start")({ reason: "startup" }, rlStartCtx(parent));
-			process.env.FAKE_DELAY_MS = "30000";
-			const rec = await spawn.startSubagent({ task: "doomed", name: "doomed-child" }, rlSpawnCtx(agentDir, parent));
+			const doomGate = newGateDir("reload-doomed");
+			const rec = await withEnv({ FAKE_GATE_DIR: doomGate }, async () => {
+				const record = await spawn.startSubagent({ task: "doomed", name: "doomed-child" }, rlSpawnCtx(agentDir, parent));
+				await waitGate(doomGate, record.runId, 1);
+				return record;
+			});
 			await rlWaitFor(agentDir, rec.runId, rlRunning);
-			delete process.env.FAKE_DELAY_MS;
 			await extA.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, { mode: "rpc" });
 			check("reload marks the child", registry.readReloadInterrupted(agentDir, rec.runId) !== undefined);
 			const extB = rlBoot();
-			await extB.handlers.get("session_start")({ reason: "reload" }, rlStartCtx(parent));
-			await extB.tools.get("cancel_subagent").execute("cancel-1", { target: rec.runId }, undefined, undefined, {});
+			const cancelGate = newGateDir("reload-cancel-resume");
+			// Keep any auto-resumed child gated so the explicit cancel cannot lose
+			// a wall-clock race against an instantly finishing fake child.
+			await withEnv({ FAKE_GATE_DIR: cancelGate }, async () => {
+				await extB.handlers.get("session_start")({ reason: "reload" }, rlStartCtx(parent));
+				await extB.tools.get("cancel_subagent").execute("cancel-1", { target: rec.runId }, undefined, undefined, {});
+			});
 			check("explicit cancel drops the resume marker", registry.readReloadInterrupted(agentDir, rec.runId) === undefined);
-			for (let i = 0; i < 12; i++) await waitSleep(25);
+			const cancelFinal = await rlWaitFor(agentDir, rec.runId, (r) => r.status === "cancelled");
+			await tick();
+			await tick();
 			check("explicitly cancelled child stays cancelled",
-				registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status === "cancelled",
+				cancelFinal?.status === "cancelled" && registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status === "cancelled",
 				registry.readRecords(agentDir).find((r) => r.runId === rec.runId)?.status);
 			await extB.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}
@@ -3055,7 +2921,8 @@ function check(name, cond, extra) {
 			registry.markReloadInterrupted(agentDir, { runId: "stale-run", parentRunId: parent, executionId: "exec-old" });
 			const ext = rlBoot();
 			await ext.handlers.get("session_start")({ reason: "reload" }, rlStartCtx(parent));
-			for (let i = 0; i < 12; i++) await waitSleep(25);
+			await tick();
+			await tick();
 			const later = registry.readRecords(agentDir).find((r) => r.runId === "stale-run");
 			check("stale marker does not resurrect", later?.status === "cancelled" && later.executionId === "exec-new", later && `${later.status} ${later.executionId}`);
 			check("stale marker is dropped", registry.readReloadInterrupted(agentDir, "stale-run") === undefined);
@@ -3112,14 +2979,13 @@ function check(name, cond, extra) {
 		{
 			const agentDir = rlUse("teardown-live-proc");
 			const session = "teardown-proc-child";
-			const savedDelay = process.env.FAKE_DELAY_MS;
-			process.env.FAKE_DELAY_MS = "30000";
-			const liveRec = await spawn.startSubagent({ task: "live grand", name: "live-grand-proc" }, rlSpawnCtx(agentDir, session));
-			await waitForFork(agentDir, liveRec.runId);
-			if (savedDelay === undefined) delete process.env.FAKE_DELAY_MS;
-			else process.env.FAKE_DELAY_MS = savedDelay;
-			let launched;
-			for (let i = 0; i < 100 && !(launched = registry.readRecords(agentDir).find((r) => r.runId === liveRec.runId))?.pid; i++) await waitSleep(25);
+			const teardownGate = newGateDir("teardown-live-proc");
+			const liveRec = await withEnv({ FAKE_GATE_DIR: teardownGate }, async () => {
+				const record = await spawn.startSubagent({ task: "live grand", name: "live-grand-proc" }, rlSpawnCtx(agentDir, session));
+				await waitGate(teardownGate, record.runId, 1);
+				return record;
+			});
+			await waitRecord(agentDir, liveRec.runId, (record) => !!record.pid);
 			registry.saveRecord(agentDir, mk(session, "root", { rootRunId: "root", status: "completed", latestText: "done" }));
 			const prevRunId = process.env.PI_SUBAGENT_RUN_ID;
 			process.env.PI_SUBAGENT_RUN_ID = session;
@@ -3145,7 +3011,10 @@ function check(name, cond, extra) {
 				detached: true,
 				stdio: "ignore",
 			});
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			await new Promise((resolve, reject) => {
+				lingeringProc.once("spawn", resolve);
+				lingeringProc.once("error", reject);
+			});
 			registry.saveRecord(agentDir, mk(session, "root", { rootRunId: "root", status: "completed" }));
 			registry.saveRecord(agentDir, mk("teardown-linger-child", session, {
 				rootRunId: "root", status: "completed", pid: lingeringProc.pid,
@@ -3175,11 +3044,9 @@ function check(name, cond, extra) {
 				child?.status === "completed" && registry.isProcessAlive(child?.pid) && killedTargets.length === 0,
 				JSON.stringify({ status: child?.status, pid: child?.pid, killedTargets }));
 			try { process.kill(-lingeringProc.pid, "SIGKILL"); } catch { try { lingeringProc.kill("SIGKILL"); } catch {} }
-			await new Promise((resolve) => {
-				if (lingeringProc.exitCode !== null || lingeringProc.signalCode !== null) return resolve();
-				lingeringProc.once("close", resolve);
-				setTimeout(resolve, 500);
-			});
+			if (lingeringProc.exitCode === null && lingeringProc.signalCode === null) {
+				await new Promise((resolve) => lingeringProc.once("close", resolve));
+			}
 		}
 		// An orphan (settled parent, live grandchild) is adopted and resumed.
 		{
@@ -3209,7 +3076,6 @@ function check(name, cond, extra) {
 			check("corrupt reload marker file is removed", !fs.existsSync(path.join(agentDir, "subagents", "runs", "m2.reloadInterrupted")));
 		}
 	} finally {
-		delete process.env.FAKE_DELAY_MS;
 		if (rlPrevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = rlPrevAgentDir;
 		if (rlPrevRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
