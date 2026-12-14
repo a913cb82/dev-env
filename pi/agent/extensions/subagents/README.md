@@ -181,15 +181,18 @@ A child disappears the moment its result is read by its direct parent via `check
 
 ## Registry maintenance
 
-Run records accumulate in `~/.pi/agent/subagents/runs/`. On every session start the extension prunes terminal runs: delivered ones older than `pruneDeliveredAfterDays` (default 14, always keeping the newest `pruneDeliveredKeep`, default 50), and undelivered ones older than `pruneUndeliveredAfterDays` (default 30, `0` disables) or beyond the newest `pruneUndeliveredKeep` (default 500, `0` disables; the cap never takes runs younger than 7 days). The newest-K keeps apply per root tree, so one busy session never evicts another session's newest runs from the shared registry. Startup also sweeps stale socket files (claimed by no live run and nothing listening), so senders stop paying wait timeouts on dead names. Running children, queued work, and young undelivered results are never pruned. Marker sidecars of pruned runs — and orphan markers whose record is already gone — go with them. Hot paths (footer ticks, tool results) share one mtime-guarded scan per registry state instead of re-reading every file, so steady-state overhead is a single directory stat.
+Run records accumulate in `~/.pi/agent/subagents/runs/`. On every session start the extension prunes terminal runs: delivered ones older than `pruneDeliveredAfterDays` (default 14, always keeping the newest `pruneDeliveredKeep`, default 50), and undelivered ones older than `pruneUndeliveredAfterDays` (default 30, `0` disables) or beyond the newest `pruneUndeliveredKeep` (default 500, `0` disables; the cap never takes runs younger than 7 days). The newest-K keeps apply per root tree, so one busy session never evicts another session's newest runs from the shared registry. Startup also sweeps stale socket files (claimed by no live run and nothing listening), so senders stop paying wait timeouts on dead names. Running children, queued work, and young undelivered results are never pruned. Marker sidecars of pruned runs — and orphan markers whose record is already gone — go with them. Hot paths (footer ticks, tool results, checks) share one generation-guarded scan per registry state instead of re-reading every file, so steady-state overhead is one tiny token read.
 
 ## Development
 
-The extension is plain TypeScript loaded directly by Pi. The regression suite uses a local fake Pi child and makes no API calls:
+The extension is plain TypeScript loaded directly by Pi. The regression suites use a local fake Pi child and make no API calls. Run them from this directory:
 
 ```sh
-npm install
-npm test
+node subagents.test.cjs
+node self-report.test.cjs
+node mesh.test.cjs
+node paths.test.cjs
+node widget.test.cjs
 ```
 
 Source files live in `extensions/subagents`, organized by responsibility:
@@ -203,7 +206,8 @@ Source files live in `extensions/subagents`, organized by responsibility:
 - `self-report.ts` — orphan completion: finalize own record at settle, wake through `delivery.ts`
 - `mesh.test.cjs` / `paths.test.cjs` / `self-report.test.cjs` — socket, path-resolution, and self-report suites
 - `events.ts` — child JSON event parsing and status updates
-- `widget.ts` — passive footer listing unread/unfinished descendants
+- `widget.ts` — passive footer listing unread/unfinished descendants and terminal progress sync
+- `progress.ts` — terminal progress edge-triggering helpers
 
 ## License
 

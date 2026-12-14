@@ -7,8 +7,8 @@ import type { AgentRecord } from "./types.ts";
 
 /** How often the live activity line is refreshed. 2s: the line is passive
  * status, and every tick runs on the TUI thread (select/copy stutter if hot).
- * Freshness is exact anyway: registry writes bump the runs-dir mtime, which
- * the shared record cache checks on every tick. */
+ * Freshness is exact anyway: every registry mutation writes a new generation
+ * token, which the shared record cache reads on every tick. */
 export const POLL_MS = 2000;
 
 function statusIcon(record: AgentRecord): string {

@@ -10,7 +10,36 @@ import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { currentDepth, loadSettings, THINKING_LEVEL_VALUES } from "./config.ts";
 import { computeFlush, restoreCostFloor, type AttributedUsage, type CostFloor } from "./cost.ts";
-import { appendAgentMessage, drainPendingMessages, executionResultKey, getCachedRecords, isProcessAlive, isTerminalStatus, hideUncollectedRow, type UncollectedHideGate, listFooterDismissed, markFooterDismissed, markRecordResultState, pruneRecords, readRecords, saveRecord, withRecordLock, markReloadInterrupted, readReloadInterrupted, listReloadInterrupted, clearReloadInterrupted, markMeshOffline, clearMeshOffline, readMeshOffline, type ReloadInterruptMarker, forwardTargetForFailed, clearRecordPid } from "./registry.ts";
+import {
+	appendAgentMessage,
+	clearMeshOffline,
+	clearRecordPid,
+	clearReloadInterrupted,
+	descendantsOf,
+	drainPendingMessages,
+	executionResultKey,
+	forwardTargetForFailed,
+	getCachedRecords,
+	hideUncollectedRow,
+	isProcessAlive,
+	isTerminalStatus,
+	listFooterDismissed,
+	listReloadInterrupted,
+	markFooterDismissed,
+	markMeshOffline,
+	markRecordResultState,
+	markReloadInterrupted,
+	pruneRecords,
+	readMeshOffline,
+	readRecords,
+	readReloadInterrupted,
+	resolveAgentPath,
+	saveRecord,
+	type ReloadInterruptMarker,
+	type UncollectedHideGate,
+	uniqueSiblingName,
+	withRecordLock,
+} from "./registry.ts";
 import { startMeshServer, meshSocketDir, meshSocketPath, sanitizeRunId, sendMeshMessage, sweepStaleSockets, type MeshEnvelope, type MeshServer } from "./mesh.ts";
 import { SubagentStatusWidget } from "./widget.ts";
 import {
@@ -23,11 +52,9 @@ import {
 	startSubagent,
 	terminateOwnedSubagents,
 } from "./spawn-agent.ts";
-import { descendantsOf, resolveAgentPath, uniqueSiblingName } from "./registry.ts";
 import { deliverMessage } from "./delivery.ts";
 import { finalizeOwnRun, maybeWakeParent, summarizeSettleEvent, type SettleEventLike } from "./self-report.ts";
-import type { AgentRecord, SubagentMessageMode, SubagentSettings, UsageSummary } from "./types.ts";
-import { normalizeMessageMode } from "./types.ts";
+import { normalizeMessageMode, type AgentRecord, type SubagentMessageMode, type SubagentSettings, type UsageSummary } from "./types.ts";
 
 interface RuntimeState {
 	runId: string;
@@ -127,7 +154,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	let sessionAbort = new AbortController();
 	let shuttingDown = false;
 	let agentActive = false;
-	
 	let isIdle: (() => boolean) | undefined;
 	let delivering = false;
 	let deliveryPaused = false;
@@ -576,7 +602,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		if (!runtime) return;
 		try {
 			// Best-effort rotation of terminal records; keeps every registry
-			// scan (widget, tool_result, waits) proportional to live work.
+			// scan (widget, tool_result, checks) proportional to live work.
 			// Undelivered runs are covered too: anything terminal older than
 			// the threshold has no live claimant left to read it.
 			const DAY_MS = 24 * 3600 * 1000;
@@ -666,12 +692,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			"subagents",
 			(tui, theme) => {
 				widget?.dispose();
-				widget = new SubagentStatusWidget(tui, theme, getAgentDir(), runtime!.runId, {
-				hideAfterMinutes: runtime!.settings.hideUncollectedAfterMinutes ?? 10,
-			}, {
-				showTerminalProgress: () => pi.getSettings().terminal?.showTerminalProgress === true,
-				isMainDriving: () => mainDriving,
-			});
+				widget = new SubagentStatusWidget(
+					tui,
+					theme,
+					getAgentDir(),
+					runtime!.runId,
+					{ hideAfterMinutes: runtime!.settings.hideUncollectedAfterMinutes ?? 10 },
+					{
+						showTerminalProgress: () => pi.getSettings().terminal?.showTerminalProgress === true,
+						isMainDriving: () => mainDriving,
+					},
+				);
 				return widget;
 			},
 			{ placement: "belowEditor" },
@@ -717,12 +748,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			}
 			const summary = summarizeSettleEvent(event);
 			if (finalizeOwnRun(agentDir, runId, summary) !== "written") return;
-			// Instant waiter wake at the root (best effort; polls cover the rest).
+			// Notify the root (best effort); an offline root sees the finalized
+			// record when it next starts or checks.
 			if (runtime.rootRunId !== runId) {
 				try {
 					await sendMeshMessage({ socketDir: meshSocketDir(agentDir), toRunId: runtime.rootRunId, fromRunId: runId, type: "settled", payload: { status: summary.status } });
 				} catch {
-					// An offline root falls back to polling.
+					// Offline root: the terminal record remains authoritative.
 				}
 			}
 			if (!parent) return;

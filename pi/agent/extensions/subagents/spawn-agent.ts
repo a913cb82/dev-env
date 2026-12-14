@@ -134,7 +134,7 @@ export async function notifyParentSettled(agentDir: string, record: AgentRecord)
 			payload: { status: record.status },
 		});
 	} catch {
-		// Parent gone or not yet listening; delivery falls back to polling.
+		// Parent gone or not yet listening; the registry remains authoritative.
 	}
 }
 

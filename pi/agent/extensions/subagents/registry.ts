@@ -497,7 +497,7 @@ export function readRecords(agentDir: string): AgentRecord[] {
 
 /** Generation-guarded shared record cache (perf).
  *
- * Pure-read hot paths (widget ticks, tool_result, wait polls, delivery) share
+ * Pure-read hot paths (widget ticks, tool_result, checks, delivery) share
  * one scan per registry state instead of re-reading hundreds of files each.
  * Every record/marker mutation in this file bumps a generation token after
  * the write, so readers in other processes or module instances (each with
