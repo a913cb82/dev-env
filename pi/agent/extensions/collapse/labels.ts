@@ -9,7 +9,7 @@
  * stops matching, everything below bails to stock behavior (never throws).
  */
 import { Container, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, truncateMiddle, wheelFrameAt } from "./logic.js";
+import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, isVisibleTextBlock, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, truncateMiddle, wheelFrameAt } from "./logic.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { currentColumns, isHiddenThinking, liveOutputPad } from "./settings.js";
 import { CollapsedLine, cachedThinkingMarkdown, dimText as dim, quietText as quiet, type MarkdownSlot } from "./line.js";
@@ -173,6 +173,10 @@ interface StandaloneView {
   /** Reused expanded Markdown: a fresh instance per frame re-parsed the
    *  whole thinking block (4ms at 4KB, 17ms at 41KB). */
   markdown?: MarkdownSlot;
+  /** Wall-clock first sighting of prose after this message's thinking.
+   *  Once prose starts the thinking is done: the spinner stops and the
+   *  displayed thinking span freezes while the answer streams. */
+  proseStart?: number;
 }
 let standaloneViews = new WeakMap<object, StandaloneView>();
 
@@ -566,14 +570,49 @@ function railLines(lines: string[], row: any, pi: ExtensionAPI): string[] {
 
 interface StandaloneInfo {
   runs: number;
-  complete: boolean;
+  /** Still actively thinking: show the wheel. False once prose follows the
+   *  thinking or the message completed. */
+  live: boolean;
   duration?: number;
+}
+
+/** True when a visible prose block comes after a non-blank thinking run.
+ *  That prose starts the answer, so the thinking block is done even though
+ *  Pi's assistant message is still streaming. */
+function hasProseAfterThinking(message: unknown): boolean {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  let sawThinking = false;
+  for (const block of content) {
+    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
+    if (part?.type === "thinking") {
+      if (typeof part.thinking === "string" && part.thinking.trim() !== "") sawThinking = true;
+    } else if (isVisibleTextBlock(block) && sawThinking) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when prose comes before a non-blank thinking run: the thinking must
+ *  stay below that prose, so a standalone block above the row would lie. */
+function hasProseBeforeThinking(message: unknown): boolean {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  let sawProse = false;
+  for (const block of content) {
+    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
+    if (isVisibleTextBlock(block)) sawProse = true;
+    else if (part?.type === "thinking" &&
+      typeof part.thinking === "string" && part.thinking.trim() !== "" && sawProse) return true;
+  }
+  return false;
 }
 
 /** The block's own clock: message timestamp to durationMs (settled) or to
  *  `now` (streaming). First sighting is the fallback when Pi omits the
  *  timestamp. `standaloneSeen` makes the raw block stable across renders. */
-function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
+function standaloneInfo(message: unknown, now = Date.now(), row?: object): StandaloneInfo {
   const msg = message as {
     content?: unknown; stopReason?: unknown; timestamp?: unknown; durationMs?: unknown;
   };
@@ -581,9 +620,13 @@ function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
   const start = typeof msg?.timestamp === "number" && Number.isFinite(msg.timestamp)
     ? msg.timestamp
     : undefined;
+  const view = row && typeof row === "object" ? standaloneView(row, message) : undefined;
+  const proseAfter = hasProseAfterThinking(message);
+  if (proseAfter && view && view.proseStart === undefined) view.proseStart = now;
   let seen = standaloneSeen.get(message as object);
   const stop = msg?.stopReason;
   const complete = typeof stop === "string" && stop !== "" && stop !== "pending" && stop !== "length";
+  const live = !complete && !proseAfter;
   if (!seen) {
     seen = { first: start ?? now, streaming: !complete };
     standaloneSeen.set(message as object, seen);
@@ -598,10 +641,22 @@ function standaloneInfo(message: unknown, now = Date.now()): StandaloneInfo {
   const stated = typeof msg?.durationMs === "number" && Number.isFinite(msg.durationMs)
     ? Math.max(0, msg.durationMs)
     : undefined;
-  const duration = stated ?? (seen.done !== undefined
-    ? Math.max(0, seen.done - seen.first)
-    : complete ? undefined : Math.max(0, now - seen.first));
-  return { runs, complete, duration };
+  let duration: number | undefined;
+  if (stated !== undefined) duration = stated;
+  else if (proseAfter) {
+    // While the answer streams, freeze the displayed span at the moment
+    // prose began; a settled restored message without durationMs stays
+    // timeless (matching resume).
+    const base = seen.first;
+    const frozen = view?.proseStart;
+    duration = complete ? undefined
+      : frozen !== undefined ? Math.max(0, frozen - base) : Math.max(0, now - base);
+  } else if (seen.done !== undefined) {
+    duration = Math.max(0, seen.done - seen.first);
+  } else {
+    duration = complete ? undefined : Math.max(0, now - seen.first);
+  }
+  return { runs, live, duration };
 }
 
 /** Write the collapsed form for a standalone thinking, streaming or
@@ -616,8 +671,8 @@ function writeStandaloneLabel(
   pi?: ExtensionAPI,
 ): void {
   try {
-    const info = standaloneInfo(message, nowMs);
-    const label = standaloneThinkingLabel(Math.max(1, info.runs), info.duration, labelBudget(width, pad), !info.complete);
+    const info = standaloneInfo(message, nowMs, row);
+    const label = standaloneThinkingLabel(Math.max(1, info.runs), info.duration, labelBudget(width, pad), info.live);
     if (row.hiddenThinkingLabel !== label) writeLabel(row, label);
     noteCollapseManagedRow(row, message);
     try {
@@ -749,7 +804,7 @@ export function restoreThinkingLabel(row: unknown, pi: ExtensionAPI): void {
     installRowRail(row, pi);
     const before = row.hiddenThinkingLabel;
     try { standaloneOwned.delete(row); } catch { /* cosmetic */ }
-    if (rowIsStreaming(row) || standaloneMessages.has(message)) {
+    if (rowIsStreaming(row) || standaloneMessages.has(message) || hasProseAfterThinking(message)) {
       writeStandaloneLabel(row, message, width, pad, undefined, pi);
       if (row.hiddenThinkingLabel !== before) requestRowRender();
       return;
@@ -794,7 +849,7 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
     // label; the preview belongs inside an opened run and must not replace
     // the block on a resize render.
     if (standaloneMessages.has(message as object) || rowIsStreaming(row) ||
-        (rowHasStandaloneLabel(row) && standaloneEligible(row, pi))) {
+        (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi) || standaloneMixedEligible(row, pi)))) {
       setStandaloneThinking(message, true);
       writeStandaloneLabel(row, message, cols, pad, undefined, pi);
       rowColumns.set(row, { cols, pad, message, label: row.hiddenThinkingLabel });
@@ -837,6 +892,7 @@ function standaloneView(row: object, message?: unknown): StandaloneView {
     view.open = false;
     view.expanded = false;
     view.markdown = undefined;
+    view.proseStart = undefined;
     view.message = message;
   }
   return view;
@@ -888,6 +944,39 @@ function standaloneCandidate(row: any, pi?: ExtensionAPI): boolean {
   }
 }
 
+/** Structural eligibility for a mixed row (thinking followed by prose) to
+ *  keep the same standalone block shape above its prose. Rows whose worry is
+ *  prose BEFORE the thinking, abort/error/length stop lines, or a live host
+ *  stay on Pi's native inline layout. */
+function standaloneMixedEligible(row: any, pi?: ExtensionAPI): boolean {
+  if (!row || typeof row !== "object") return false;
+  if (pi && !isHiddenThinking(pi)) return false;
+  if (isRowLiveHosted(row)) return false;
+  const container = row.contentContainer as { children?: unknown } | undefined;
+  if (!container || !Array.isArray(container.children)) return false;
+  const message = row.lastMessage as {
+    role?: unknown; stopReason?: unknown; content?: unknown;
+  } | undefined;
+  if (!message || message.role !== "assistant") return false;
+  const stop = message.stopReason;
+  if (stop === "aborted" || stop === "error" || stop === "length") return false;
+  if (!hasThinkingText(message)) return false;
+  if (hasProseBeforeThinking(message)) return false;
+  return hasProseAfterThinking(message);
+}
+
+function standaloneMixedCandidate(row: any, pi?: ExtensionAPI): boolean {
+  try {
+    if (!standaloneMixedEligible(row, pi)) return false;
+    const message = row.lastMessage as object;
+    return standaloneMessages.has(message) ||
+      (row as { isStreaming?: unknown }).isStreaming === true ||
+      rowHasStandaloneLabel(row);
+  } catch {
+    return false;
+  }
+}
+
 function rowOutputPad(row: any, pi?: ExtensionAPI): number {
   const own = row?.outputPad;
   if (typeof own === "number" && Number.isFinite(own) && own >= 0) return Math.floor(own);
@@ -906,14 +995,20 @@ function standaloneLines(row: any, width: number, pi?: ExtensionAPI): string[] |
   }
 }
 
-function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): string[] | undefined {
-  if (!standaloneCandidate(row, pi)) return undefined;
-  const message = row.lastMessage;
-  const info = standaloneInfo(message);
+/** Header + optional preview/full text + footer for one thinking block.
+ *  `withSpacer` includes the blank row Pi keeps above a thinking block. */
+function standaloneBlockLines(
+  row: any,
+  message: unknown,
+  width: number,
+  pi: ExtensionAPI | undefined,
+  withSpacer: boolean,
+): string[] | undefined {
   const view = standaloneView(row, message);
+  const info = standaloneInfo(message, Date.now(), row);
   const theme = activeTheme() ?? plainTheme;
   const pad = rowOutputPad(row, pi);
-  const live = !info.complete;
+  const live = info.live;
   const time = info.duration === undefined ? "" : formatRunDuration(info.duration);
   const right = time ? dim(theme, time) : "";
   const left = quiet(theme, `${Math.max(1, info.runs)} thinking`);
@@ -925,17 +1020,14 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
     !view.open && live,
     view.open ? "▾" : live ? undefined : "▸",
   );
-  // Keep the blank row Pi puts above a thinking block. The stock hidden
-  // row renders it as an OSC-133 marker line; returning only our header
-  // glued the standalone block to whatever came before it.
-  const lines = ["", ...header.render(width)];
+  const lines = withSpacer ? ["", ...header.render(width)] : [...header.render(width)];
   if (!view.open) return lines;
   if (view.expanded) {
-    const text = extractThinkingText(message) ?? "";
+    const text = extractThinkingText(message as any) ?? "";
     view.markdown ??= {};
     lines.push(...cachedThinkingMarkdown(view.markdown, text, pad, theme).render(width));
   } else {
-    const text = extractThinkingText(message) ?? "";
+    const text = extractThinkingText(message as any) ?? "";
     const preview = new CollapsedLine(
       quiet(theme, thinkingPreview(text, 240)),
       dim(theme, formatCharCount(text.length)),
@@ -949,6 +1041,14 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   // the block's time, so the close row stays as short as the sample block.
   const footer = new CollapsedLine(quiet(theme, "Collapse"), "", pad, theme, false, "▴");
   lines.push(...footer.render(width));
+  return lines;
+}
+
+function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): string[] | undefined {
+  if (!standaloneCandidate(row, pi)) return undefined;
+  const message = row.lastMessage;
+  const lines = standaloneBlockLines(row, message, width, pi, true);
+  if (!lines) return undefined;
   // Pi's AssistantMessageComponent wraps a tool-less message in OSC 133
   // zone marks. Replacing its lines must not silently drop shell-integration
   // boundaries (same positions, zero display width).
@@ -958,6 +1058,51 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
     lines[lines.length - 1] = "\x1b]133;B\x07\x1b]133;C\x07" + lines[lines.length - 1];
   }
   return lines;
+}
+
+/** A pure thinking row followed by prose (the streaming answer) still wears
+ *  the same block shape: the block lines replace Pi's hidden label line and
+ *  the prose lines stay mounted below. */
+interface MixedBlockLayout {
+  lines: string[];
+  /** Displayed y of the header (first block line). */
+  headerY: number;
+  /** Displayed y just past the block (first line after header/preview/footer). */
+  endY: number;
+  /** Extra lines inserted relative to the single native label line. */
+  delta: number;
+}
+
+function standaloneMixedLayout(
+  row: any,
+  width: number,
+  pi: ExtensionAPI,
+  renderOrig: () => string[],
+): MixedBlockLayout | undefined {
+  try {
+    if (!standaloneMixedCandidate(row, pi)) return undefined;
+    const message = row.lastMessage;
+    const native = renderOrig();
+    if (!Array.isArray(native)) return undefined;
+    const pad = rowOutputPad(row, pi);
+    const found = findLabelLines(native, row?.hiddenThinkingLabel, pad);
+    if (found.length === 0) return undefined;
+    const first = found[0]!.index;
+    const block = standaloneBlockLines(row, message, width, pi, false);
+    if (!block || block.length === 0) return undefined;
+    const skip = new Set(found.map((line) => line.index));
+    const before = native.slice(0, first);
+    const after = native.slice(first + 1).filter((_, i) => !skip.has(first + 1 + i));
+    const lines = [...before, ...block, ...after];
+    return {
+      lines,
+      headerY: first,
+      endY: first + block.length,
+      delta: lines.length - native.length,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /** A row wearing our standalone label that the block cannot honor: prose
@@ -1085,6 +1230,7 @@ export function pokeStandaloneRows(): boolean {
   try {
     const live = liveRows.some((row) =>
       (standaloneCandidate(row) || standaloneInlineApplicable(row, undefined)) &&
+      hasProseAfterThinking((row as { lastMessage?: unknown }).lastMessage) === false &&
       (row as { isStreaming?: unknown }).isStreaming === true);
     if (live) requestRowRender();
     return live;
@@ -1131,6 +1277,8 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
       healPartialDetachedRow(row);
       const block = standaloneLines(row, width, pi);
       if (block) return block;
+      const mixed = standaloneMixedLayout(row, width, pi, () => orig(width));
+      if (mixed) return mixed.lines;
       const inline = standaloneInlineRender(row, width, pi, () => orig(width));
       if (inline) return inline.lines;
       standaloneViews.delete(row);
@@ -1154,6 +1302,40 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
         }
         const width = typeof event.width === "number" ? event.width : (currentColumns() ?? 80);
         if (!standaloneCandidate(row, pi)) {
+          const mixed = standaloneMixedLayout(row, width, pi, () => orig(width));
+          if (mixed) {
+            const y = typeof event.y === "number" ? event.y : -1;
+            const view = standaloneView(row, (row as any)?.lastMessage);
+            const headerY = mixed.headerY;
+            const footerY = mixed.endY - 1;
+            if (!view.open) {
+              if (y === headerY) {
+                view.open = true;
+                view.expanded = false;
+                requestRowRender();
+                return { handled: true };
+              }
+              if (y < headerY) return { handled: true };
+              return handle(event);
+            }
+            if (y === headerY || y === footerY) {
+              view.open = false;
+              view.expanded = false;
+              requestRowRender();
+              return { handled: true };
+            }
+            if (y > headerY && y < footerY) {
+              view.expanded = !view.expanded;
+              requestRowRender();
+              return { handled: true };
+            }
+            if (y >= mixed.endY) {
+              return mixed.delta !== 0
+                ? handle({ ...(event as Record<string, unknown>), y: y - mixed.delta })
+                : handle(event);
+            }
+            return { handled: true };
+          }
           const inline = standaloneInlineRender(row, width, pi, () => orig(width));
           if (!inline) return handle(event);
           const y = typeof event.y === "number" ? event.y : -1;
@@ -1273,7 +1455,7 @@ export function reconcileThinkingLabels(pi: ExtensionAPI): number {
         // standalone label only counts when the row is still structurally
         // eligible (never on prose or an unsafe stop).
         const standalone = standaloneMessages.has(message as object) || streaming ||
-          (rowHasStandaloneLabel(row) && standaloneEligible(row, pi));
+          (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi) || standaloneMixedEligible(row, pi)));
         if (standalone) setStandaloneThinking(message, true);
         // Cache hit first: a steady row costs one WeakMap read per pass, not
         // a rail install. Verify the actual label too: an external Pi rebuild
@@ -1452,7 +1634,7 @@ export function walkerWidget(): Component {
  *  ignores Pi's child layout, so wrapper spacer surgery is unnecessary. */
 export function isStandaloneBlockRow(row: unknown, pi: ExtensionAPI): boolean {
   try {
-    return standaloneCandidate(row, pi);
+    return standaloneCandidate(row, pi) || standaloneMixedCandidate(row, pi);
   } catch {
     return false;
   }

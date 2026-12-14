@@ -714,6 +714,89 @@ const loadFixture = (name) =>
       settled.join("\n"));
   }
 
+  // R16b. A first-turn singleton thinking block (no tool run to host it)
+  // followed by a streaming answer must stop spinning once prose starts, and
+  // uncollapsing it must use the same header-row-footer block depth as any
+  // other standalone thinking block while keeping the prose below.
+  {
+    const world = driver.createWorld(PI, { width: 100 });
+    await driver.restore(world, []);
+    const deep = "THINKSTART " + "A".repeat(120) + " NEEDLE-MIXED-FULL " + "B".repeat(220);
+    await driver.runLive(world, [
+      { op: "user", text: "go" },
+      { op: "start", id: "a" },
+      { op: "thinking", id: "a", text: deep },
+      { op: "tick" },
+    ]);
+    const liveThinking = driver.dump(world).lines;
+    check("streaming thinking-only singleton spins",
+      liveThinking.some((l) => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]1 thinking\b/.test(l.trimStart())),
+      liveThinking.join("\n"));
+
+    await driver.runLive(world, [
+      { op: "text", id: "a", text: "ANSWER STREAMING NOW" },
+      { op: "tick" },
+    ]);
+    const streaming = driver.dump(world).lines;
+    const line = streaming.find((l) => l.includes("1 thinking"));
+    const prose = streaming.findIndex((l) => l.includes("ANSWER STREAMING NOW"));
+    check("mixed streaming singleton stops its wheel when the answer starts",
+      line !== undefined && line.trimStart().startsWith("▸1 thinking") &&
+        !/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line) && prose > streaming.indexOf(line),
+      streaming.join("\n"));
+
+    const row = world.assistantComps.get("a");
+    const plain = (lines) => lines.map((l) => l
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-9;]*m/g, ""));
+    const closed = plain(row.render(100));
+    const headerY = closed.findIndex((l) => l.trimStart().startsWith("▸1 thinking"));
+    row.handleMouse({ type: "click", button: "left", x: 2, y: headerY, width: 100, height: 60 });
+    const first = plain(row.render(100));
+    const firstText = first.join("\n");
+    const firstHeader = first.findIndex((l) => l.trimStart().startsWith("▾1 thinking"));
+    const firstPreview = first.findIndex((l) => l.includes("\u258f"));
+    const firstFooter = first.findIndex((l) => l.trimStart().startsWith("▴Collapse"));
+    const firstProse = first.findIndex((l) => l.includes("ANSWER STREAMING NOW"));
+    check("mixed singleton uncollapses to header-row-footer",
+      firstHeader >= 0 && firstPreview > firstHeader && firstFooter > firstPreview,
+      firstText);
+    check("mixed singleton preview hides the full thinking text",
+      firstPreview >= 0 && firstText.includes("THINKSTART") && !firstText.includes("NEEDLE-MIXED-FULL"),
+      firstText);
+    check("mixed singleton keeps prose below its block",
+      firstProse > firstFooter && firstText.includes("ANSWER STREAMING NOW"), firstText);
+
+    row.handleMouse({ type: "click", button: "left", x: 2, y: firstPreview, width: 100, height: 60 });
+    const expanded = plain(row.render(100));
+    const expandedText = expanded.join("\n");
+    const expandedFooter = expanded.findIndex((l) => l.trimStart().startsWith("▴Collapse"));
+    const expandedProse = expanded.findIndex((l) => l.includes("ANSWER STREAMING NOW"));
+    check("mixed singleton preview expands to the full thinking text",
+      expandedText.includes("NEEDLE-MIXED-FULL") && expandedText.includes("ANSWER STREAMING NOW") &&
+        expandedProse > expandedFooter,
+      expandedText);
+
+    row.handleMouse({ type: "click", button: "left", x: 2, y: expandedFooter, width: 100, height: 60 });
+    const reclosed = plain(row.render(100));
+    check("mixed singleton footer collapses back to its header",
+      reclosed.some((l) => l.trimStart().startsWith("▸1 thinking")) &&
+        reclosed.some((l) => l.includes("ANSWER STREAMING NOW")) &&
+        !reclosed.some((l) => l.includes("\u258f") || l.includes("NEEDLE-MIXED-FULL")),
+      reclosed.join("\n"));
+
+    await driver.runLive(world, [
+      { op: "end", id: "a", stop: "stop" },
+      { op: "tick" },
+    ]);
+    const settled = driver.dump(world).lines;
+    check("settled mixed singleton keeps its collapsed block above prose",
+      settled.some((l) => l.trimStart().startsWith("▸1 thinking")) &&
+        settled.some((l) => l.includes("ANSWER STREAMING NOW")) &&
+        !settled.some((l) => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l.trimStart())),
+      settled.join("\n"));
+  }
+
   // R17. The message's own tool mounts after the thinking: the live item
   // moves under that tool (before it), not after the previous block.
   {
@@ -1081,9 +1164,8 @@ const loadFixture = (name) =>
   }
 
   // R30. A finished mixed standalone (thinking + own prose + own tool, R9
-  // shape) honors the same click depth as a pure block: label → preview →
-  // full → label, without hiding the prose. Before, the first click fell
-  // through to Pi native and expanded the full text immediately.
+  // shape) keeps the same header-row-footer block depth as any standalone
+  // block while keeping the prose mounted below.
   {
     const world = driver.createWorld(PI, { width: 100 });
     await driver.restore(world, []);
@@ -1110,18 +1192,21 @@ const loadFixture = (name) =>
     row.handleMouse({ type: "click", button: "left", x: 2, y: labelY, width: 100, height: 60 });
     const first = plain(row.render(100));
     const firstText = first.join("\n");
-    check("first click shows the preview, not the full text",
-      first.some((l) => l.includes("\u258f")) && !firstText.includes("NEEDLE-DEEP-IN-FULL-TEXT"), firstText);
+    const firstHeader = first.findIndex((l) => l.trimStart().startsWith("▾1 thinking"));
+    const firstFooter = first.findIndex((l) => l.trimStart().startsWith("▴Collapse"));
+    check("first click shows the header-row-footer block",
+      firstHeader >= 0 && firstFooter > firstHeader &&
+        first.some((l) => l.includes("\u258f")) && !firstText.includes("NEEDLE-DEEP-IN-FULL-TEXT"), firstText);
     check("first click keeps the prose", firstText.includes("Some prose here"), firstText);
     const previewY = first.findIndex((l) => l.includes("\u258f"));
     row.handleMouse({ type: "click", button: "left", x: 2, y: previewY, width: 100, height: 60 });
     const secondText = plain(row.render(100)).join("\n");
     check("second click expands the full text",
       secondText.includes("NEEDLE-DEEP-IN-FULL-TEXT") && secondText.includes("Some prose here"), secondText);
-    const fullY = plain(row.render(100)).findIndex((l) => l.includes("NEEDLE-DEEP-IN-FULL-TEXT"));
-    row.handleMouse({ type: "click", button: "left", x: 2, y: fullY, width: 100, height: 60 });
+    const fullFooter = plain(row.render(100)).findIndex((l) => l.trimStart().startsWith("▴Collapse"));
+    row.handleMouse({ type: "click", button: "left", x: 2, y: fullFooter, width: 100, height: 60 });
     const thirdText = plain(row.render(100)).join("\n");
-    check("third click collapses back to the label",
+    check("third click on the footer collapses back to the label",
       /\s*▸\d+ thinking\b/.test(thirdText) && !thirdText.includes("NEEDLE-DEEP-IN-FULL-TEXT") &&
       thirdText.includes("Some prose here"), thirdText);
   }

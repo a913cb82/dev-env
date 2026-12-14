@@ -6309,6 +6309,7 @@ function clickFirstRow(comp) {
 
   // 113. Expanded inline preview: clicks below the spliced span are translated
   // back to Pi's native child coordinates instead of hitting the wrong row.
+  // Prose before the thinking keeps this row on the native inline path.
   {
     const labelsLib = await loadLabels();
     const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
@@ -6321,7 +6322,7 @@ function clickFirstRow(comp) {
       const text = "line one\nline two\nline three\nline four";
       const msg = {
         role: "assistant", timestamp: now - 1000, stopReason: "stop", durationMs: 1000,
-        content: [{ type: "thinking", thinking: text }, { type: "text", text: "prose line" }],
+        content: [{ type: "text", text: "prose line" }, { type: "thinking", thinking: text }],
       };
       const textNode = { text: "Thinking...", setText(v) { this.text = v; } };
       const labelRegion = {
@@ -6453,7 +6454,7 @@ function clickFirstRow(comp) {
         // Closed streaming inline row: label refreshes as the clock advances.
         const streamMsg = {
           role: "assistant", timestamp: T0, stopReason: null,
-          content: [{ type: "thinking", thinking: "streaming inline thinking" }, { type: "text", text: "prose stays" }],
+          content: [{ type: "text", text: "prose stays" }, { type: "thinking", thinking: "streaming inline thinking" }],
         };
         const streamTextNode = { text: "Thinking...", setText(v) { this.text = v; } };
         const streamLabelRegion = { onMouse() { return undefined; }, child: streamTextNode };
@@ -6994,6 +6995,93 @@ function clickFirstRow(comp) {
         check("reused row for a new message starts collapsed",
           reused.length === 2 && reused[1].startsWith("▸1 thinking"),
           JSON.stringify(reused));
+      });
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      columns.restore();
+    }
+  }
+
+  // 122. A thinking-then-prose row renders the same block depth through the
+  // real TUI Container dispatch, stops its wheel as soon as prose starts,
+  // and keeps an opened block open across Pi's streaming message copies.
+  {
+    const labelsLib = await loadLabels();
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const tui = await jiti.import("@earendil-works/pi-tui");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const columns = preserveColumns();
+    columns.set(100);
+    const now = 1700000000000;
+    try {
+      await withDateNow(now, async () => {
+        const thinking = "mixed dispatch body ".repeat(40);
+        const msg = {
+          role: "assistant", timestamp: now - 3000, stopReason: null,
+          content: [
+            { type: "thinking", thinking },
+            { type: "text", text: "ANSWER BODY VISIBLE" },
+          ],
+        };
+        const row = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        row.updateContent(msg, true);
+        labelsLib.setActiveTheme(theme);
+        labelsLib.captureWalkerTui({ children: [row] });
+        labelsLib.setStandaloneThinking(msg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const closed = row.render(100).map(plainText);
+        check("mixed prose row starts as a settled block, not a spinner",
+          closed.some((l) => l.startsWith("▸1 thinking")) &&
+            !closed.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)) &&
+            closed.some((l) => l.includes("ANSWER BODY VISIBLE")),
+          JSON.stringify(closed));
+
+        const container = new tui.Container();
+        container.addChild(row);
+        container.render(100);
+        const handled = container.handleMouse({
+          type: "click", button: "left", x: 2, y: 1, width: 100, height: 60,
+        });
+        const opened = row.render(100).map(plainText);
+        const header = opened.findIndex((l) => l.startsWith("▾1 thinking"));
+        const preview = opened.findIndex((l) => l.includes("\u258f"));
+        const footer = opened.findIndex((l) => l.startsWith("▴Collapse"));
+        const prose = opened.findIndex((l) => l.includes("ANSWER BODY VISIBLE"));
+        check("real Container dispatch opens the mixed block above its prose",
+          handled?.handled === true && header >= 0 && preview > header &&
+            footer > preview && prose > footer,
+          JSON.stringify({ handled, opened }));
+
+        const delta = {
+          ...msg,
+          content: [
+            { type: "thinking", thinking: thinking + " more" },
+            { type: "text", text: "ANSWER BODY VISIBLE plus streamed words" },
+          ],
+        };
+        row.updateContent(delta, true);
+        labelsLib.setStandaloneThinking(delta, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const afterDelta = row.render(100).map(plainText);
+        check("streaming copy keeps the mixed block open with new prose",
+          afterDelta.some((l) => l.startsWith("▾1 thinking")) &&
+            afterDelta.some((l) => l.startsWith("▴Collapse")) &&
+            afterDelta.some((l) => l.includes("plus streamed words")),
+          JSON.stringify(afterDelta));
+
+        const deltaFooter = afterDelta.findIndex((l) => l.startsWith("▴Collapse"));
+        container.render(100);
+        container.handleMouse({
+          type: "click", button: "left", x: 2, y: deltaFooter, width: 100, height: 60,
+        });
+        const reclosed = row.render(100).map(plainText);
+        check("closing the mixed block restores its header and prose",
+          reclosed.some((l) => l.startsWith("▸1 thinking")) &&
+            !reclosed.some((l) => l.startsWith("▴Collapse") || l.includes("\u258f")) &&
+            reclosed.some((l) => l.includes("plus streamed words")),
+          JSON.stringify(reclosed));
       });
     } finally {
       labelsLib.setActiveTheme(undefined);

@@ -219,10 +219,13 @@ reused row carrying a genuinely new message starts closed. The block keeps
 Pi's blank spacer above its header, so it never glues itself to a preceding
 row. A thinking preview inside an opened run renders its full text the same
 way, so hidden thinking matches a visible thinking block once expanded.
-(Mixed thinking-plus-prose rows keep their prose in place: the label line
-itself cycles label → preview → full text → label on click, so the depth
-matches a pure block without ever hiding the prose. The same inline cycle
-covers a standalone row carrying Pi's own abort/error line.)
+(A row whose thinking is followed by its prose keeps the prose mounted
+below the same header-preview-footer block: the block replaces the hidden
+label line, its wheel stops once prose starts, and its header/preview/footer
+keep the pure block's click depth without ever hiding the prose. Rows whose
+prose comes before the thinking, and standalone rows carrying Pi's own
+abort/error line, keep the prose/stop line intact and cycle only the label
+line through label → preview → full text → label.)
 Each row opens its stock cell at the depth Pi currently asks for:
 
 | Pi (ctrl+o) | At rest | After click |
@@ -305,12 +308,15 @@ the next frame; the completed detach replaces the provisional item, so live,
 resume, and restore agree and no thinking is counted twice. Any failure
 restores the stock row (fail-open).
 A streaming thinking with no host yet is already a collapsed block in
-place: wheel, `N thinking`, and elapsed time, with the text hidden. The
-first delta may still show Pi's stock `Thinking...` before its region
-exists; from the next delta on, the block owns the line. If a run can host
-it, the block disappears into that run and the preview text appears only
-inside an opened run. This keeps the latest thinking a single line instead
-of a growing prose row.
+place: wheel, `N thinking`, and elapsed time, with the text hidden. Once
+prose starts after that thinking, the block is done: the wheel stops, the
+header shows `▸N thinking`, the elapsed span freezes while the answer
+streams, and the prose stays mounted below the block at the same
+header-preview-footer depth. The first delta may still show Pi's stock
+`Thinking...` before its region exists; from the next delta on, the block
+owns the line. If a run can host it, the block disappears into that run and
+the preview text appears only inside an opened run. This keeps the latest
+thinking a single line instead of a growing prose row.
 
 The count updates while streaming; a closed header repaints only when the
 count or its all-inclusive clock changes, an open one on every delta.
@@ -335,9 +341,11 @@ Two more rules keep live and reloaded sessions identical. A message that is
 still streaming is never removed whole: its prose can arrive after the
 thinking, and removing the row lost that prose (the block then started below
 it, and the header flickered between a label and the collapsed cell). And a
-thinking that precedes its OWN message's prose stays in the row as
-`▸N thinking` (a wheel while it streams) when the run's block mounts below
-that row (Pi mounts a message's own tool component after the whole row).
+thinking that precedes its OWN message's prose stays in the row as the
+`▸N thinking` block above that prose (a wheel only until the prose starts;
+its header-preview-footer block opens above the prose) when the run's block
+mounts below that row (Pi mounts a message's own tool component after the
+whole row).
 When the run began at an earlier tool, its block already sits ABOVE the row:
 the thinking detaches into that block instead, which is still above the
 prose. A thinking that arrives after prose never attaches backward across
