@@ -6928,6 +6928,79 @@ function clickFirstRow(comp) {
     piL.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
   }
 
+  // 121. Streaming updates deliver fresh message copies with the same
+  // timestamp. An open standalone block must stay open across those copies
+  // (and the final copy); only a genuinely new message object on a reused
+  // row starts collapsed.
+  {
+    const labelsLib = await loadLabels();
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const columns = preserveColumns();
+    columns.set(100);
+    const now = 1700000000000;
+    try {
+      await withDateNow(now, async () => {
+        const first = {
+          role: "assistant", timestamp: now - 3000, stopReason: "pending",
+          content: [{ type: "thinking", thinking: "singleton stream body ".repeat(20) }],
+        };
+        const row = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        row.updateContent(first, true);
+        labelsLib.setActiveTheme(theme);
+        labelsLib.captureWalkerTui({ children: [row] });
+        labelsLib.setStandaloneThinking(first, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const closed = row.render(100).map(plainText);
+        row.handleMouse({ type: "click", button: "left", y: 1, width: 100, height: closed.length });
+        const opened = row.render(100).map(plainText);
+        check("streaming standalone opens with a block",
+          opened.length === 4 && opened[1].startsWith("▾1 thinking") &&
+            opened[3].startsWith("▴Collapse"),
+          JSON.stringify(opened));
+
+        const second = {
+          ...first,
+          content: [{ type: "thinking", thinking: "singleton stream body ".repeat(20) + "more" }],
+        };
+        row.updateContent(second, true);
+        labelsLib.setStandaloneThinking(second, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const afterDelta = row.render(100).map(plainText);
+        check("streaming delta copy keeps the standalone block open",
+          afterDelta.length === 4 && afterDelta[1].startsWith("▾1 thinking") &&
+            afterDelta[3].startsWith("▴Collapse"),
+          JSON.stringify(afterDelta));
+
+        const final = { ...second, stopReason: "stop", durationMs: 3000 };
+        row.updateContent(final, false);
+        labelsLib.reconcileThinkingLabels(piS);
+        const afterFinal = row.render(100).map(plainText);
+        check("final message copy keeps the standalone block open",
+          afterFinal.length === 4 && afterFinal[1].startsWith("▾1 thinking") &&
+            afterFinal[3].startsWith("▴Collapse"),
+          JSON.stringify(afterFinal));
+
+        const nextMsg = {
+          role: "assistant", timestamp: now + 5000, stopReason: "stop", durationMs: 1000,
+          content: [{ type: "thinking", thinking: "brand new message body ".repeat(20) }],
+        };
+        row.updateContent(nextMsg, false);
+        labelsLib.setStandaloneThinking(nextMsg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const reused = row.render(100).map(plainText);
+        check("reused row for a new message starts collapsed",
+          reused.length === 2 && reused[1].startsWith("▸1 thinking"),
+          JSON.stringify(reused));
+      });
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      columns.restore();
+    }
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

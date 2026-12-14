@@ -812,12 +812,28 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
   }
 }
 
+/** Pi streams fresh message copies with the same timestamp on every delta
+ *  and on message_end. Treat those as the same logical message so an open
+ *  block does not collapse on the next frame; only a reused row carrying a
+ *  genuinely different message starts closed. */
+function sameStandaloneMessage(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a as { role?: unknown; timestamp?: unknown };
+  const right = b as { role?: unknown; timestamp?: unknown };
+  if (left.role !== right.role) return false;
+  return left.timestamp !== undefined && right.timestamp !== undefined &&
+    left.timestamp === right.timestamp;
+}
+
 function standaloneView(row: object, message?: unknown): StandaloneView {
   let view = standaloneViews.get(row);
   if (!view) {
     view = { open: false, expanded: false, message };
     standaloneViews.set(row, view);
-  } else if (message !== undefined && view.message !== message) {
+  } else if (message !== undefined && view.message === undefined) {
+    view.message = message;
+  } else if (message !== undefined && !sameStandaloneMessage(view.message, message)) {
     view.open = false;
     view.expanded = false;
     view.markdown = undefined;
