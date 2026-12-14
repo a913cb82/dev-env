@@ -213,10 +213,12 @@ every state: settled or live, tool or thinking, it still has a header and
 the same click depth. A standalone `▸N thinking` block follows the same
 depth: its header opens `▾` + one preview row + `▴Collapse`, the preview
 expands the full thinking text in place with Pi's Markdown renderer and
-thinking style, and the footer closes it. The block keeps Pi's blank spacer
-above its header, so it never glues itself to a preceding row. A thinking
-preview inside an opened run renders its full text the same way, so hidden
-thinking matches a visible thinking block once expanded.
+thinking style, and the footer closes it. An opened block stays open across
+Pi's streaming message copies (same timestamp) and the final copy; only a
+reused row carrying a genuinely new message starts closed. The block keeps
+Pi's blank spacer above its header, so it never glues itself to a preceding
+row. A thinking preview inside an opened run renders its full text the same
+way, so hidden thinking matches a visible thinking block once expanded.
 (Mixed thinking-plus-prose rows keep their prose in place: the label line
 itself cycles label → preview → full text → label on click, so the depth
 matches a pure block without ever hiding the prose. The same inline cycle
@@ -293,10 +295,15 @@ that is still streaming is hosted provisionally by the run it will join:
 its Pi row's hidden label is emptied (so Pi draws no separate line) and the
 run's trace renders the growing preview. It attaches to its own message's
 tool when that tool mounts (before the tool), else backward to the newest
-current run after its last tool. The host is dropped the moment the row
-gains prose, loses its turn, or completes; the completed detach then
-replaces the provisional item, so live, resume, and restore agree and no
-thinking is counted twice. Any failure restores the stock row (fail-open).
+current run after its last tool. When prose begins after the thinking (the
+answer is streaming), the row stays hosted: the thinking is already done,
+so the block header and preview stop spinning while the prose stays mounted
+below, and the live and settled layouts agree from the first answer token.
+Prose arriving before the thinking (or a lost turn) releases the host, and a
+completed message hands the provisional item to the completed detach before
+the next frame; the completed detach replaces the provisional item, so live,
+resume, and restore agree and no thinking is counted twice. Any failure
+restores the stock row (fail-open).
 A streaming thinking with no host yet is already a collapsed block in
 place: wheel, `N thinking`, and elapsed time, with the text hidden. The
 first delta may still show Pi's stock `Thinking...` before its region
