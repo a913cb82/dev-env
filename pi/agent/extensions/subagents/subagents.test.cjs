@@ -86,7 +86,6 @@ function check(name, cond, extra) {
 	const registry = await jiti.import(path.join(HERE, "registry.ts"));
 	const events = await jiti.import(path.join(HERE, "events.ts"));
 	const spawn = await jiti.import(path.join(HERE, "spawn-agent.ts"));
-	const wait = await jiti.import(path.join(HERE, "wait.ts"));
 	const cost = await jiti.import(path.join(HERE, "cost.ts"));
 	const { SubagentStatusWidget, POLL_MS } = await jiti.import(path.join(HERE, "widget.ts"));
 	const mesh = await jiti.import(path.join(HERE, "mesh.ts"));
@@ -199,32 +198,10 @@ function check(name, cond, extra) {
 		check("cancel keeps the spinner while a sibling works", wireCalls.length === beforeCancel && wireCalls[wireCalls.length - 1] === true, JSON.stringify(wireCalls));
 		await wireTools.get("cancel_subagent").execute("x", { target: "wire-child" }, undefined, undefined, {});
 		check("last cancel clears without invalidate", wireCalls.length === beforeCancel + 1 && wireCalls[wireCalls.length - 1] === false, JSON.stringify(wireCalls));
-		// check(any) must not return stale finishes: with both children
-		// delivered and a third running, the wait pends past macrotask
-		// flushes and resolves only when the new child settles (here via
-		// cancel, whose trackChild wakes the waiter deterministically).
 		const delivered = await wireTools.get("check_subagents").execute("x", {}, undefined, undefined, {});
 		const deliveredText = JSON.stringify(delivered.content);
 		check("setup delivers both children", deliveredText.includes("wire-child") && deliveredText.includes("wire-child2"), deliveredText.slice(-300));
-		const wnow3 = new Date().toISOString();
-		registry.saveRecord(wireDir, {
-			version: 1, runId: "wire-child3", parentRunId: "wire-parent", rootRunId: "wire-parent",
-			sessionId: "s-wire3", name: "wire-child3", task: "t", cwd: "/tmp", model: "prov/m",
-			thinking: "xhigh", depth: 1, maxDepth: 3, status: "running", usage: { ...wusage },
-			startedAt: wnow3, updatedAt: wnow3,
-		});
-		let anyDone = false;
-		const anyPending = wireTools.get("wait_subagents").execute("x", { mode: "any", timeoutMs: 5000 }, undefined, undefined, {}).then((result) => {
-			anyDone = true;
-			return result;
-		});
-		await tick();
-		await tick();
-		await tick();
-		check("any waits past claimed finishes", anyDone === false);
-		await wireTools.get("cancel_subagent").execute("x", { target: "wire-child3" }, undefined, undefined, {});
-		const anyResult = await anyPending;
-		check("any returns the newly finished child", JSON.stringify(anyResult.content).includes("wire-child3"), JSON.stringify(anyResult.content).slice(-300));
+		check("wait_subagents is not registered", !wireTools.has("wait_subagents"), [...wireTools.keys()].join(","));
 		wireWidget.dispose();
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -972,240 +949,8 @@ function check(name, cond, extra) {
 		check("clearRecordPid preserves the current execution claim", closed.pid === undefined && closed.resultsDelivered);
 	}
 
-	// --- wait ---
+	// Event-loop helpers shared by the integration tests below.
 	const waitSleep = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
-	const waitCase = (name) => path.join(sandbox, `wait-${name}`);
-	const waitRecord = (dir, parent, runId, status, extra = {}) =>
-		registry.saveRecord(dir, mk(runId, parent, { rootRunId: parent, status, ...extra }));
-
-	{
-		const dir = waitCase("idle");
-		let idleRows;
-		const idlePending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000 }).then((rows) => { idleRows = rows; });
-		await tick();
-		check("wait returns immediately when no children", idleRows !== undefined && idleRows.length === 0, String(idleRows && idleRows.length));
-		await idlePending;
-	}
-
-	{
-		const dir = waitCase("already");
-		waitRecord(dir, "parent", "done", "completed");
-		let alreadyRows;
-		const alreadyPending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000 }).then((rows) => { alreadyRows = rows; });
-		await tick();
-		check("wait returns immediately when all terminal", alreadyRows !== undefined && alreadyRows.length === 1, String(alreadyRows && alreadyRows.length));
-		await alreadyPending;
-	}
-
-	// --- wait default poll interval (perf: polls must stay cheap, not rare) ---
-	// Explicit waits need a responsive default (cross-process finishes), so the
-	// interval stays 250ms; the shared record cache is what makes each poll
-	// cheap. This guards that composition: ~2s pending must cost few scans.
-	check("default wait poll interval is 250ms", wait.DEFAULT_POLL_MS === 250, String(wait.DEFAULT_POLL_MS));
-
-	{
-		// Behavioral: a pending wait with no in-process notify polls via the
-		// default interval, but every poll must be a cache hit, not a rescan.
-		// 2100ms at 250ms polls ~= 11 polls; total directory scans must stay
-		// at the pre-checks + final snapshot (~3). Scan counting via hook.
-		const dir = waitCase("poll-rate");
-		waitRecord(dir, "parent", "live", "thinking");
-		countReaddirFor = path.join(dir, "subagents", "runs");
-		readdirScanCount = 0;
-		try {
-			await wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 2100 });
-		} finally {
-			countReaddirFor = null;
-		}
-		check("pending wait polls from cache without rescanning", readdirScanCount <= 3, `scans=${readdirScanCount}`);
-	}
-
-	{
-		const dir = waitCase("notify");
-		waitRecord(dir, "parent", "live", "thinking");
-		let notifiedRows;
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, pollMs: 10000 }).then((rows) => { notifiedRows = rows; });
-		await tick();
-		waitRecord(dir, "parent", "live", "completed", { latestText: "notified" });
-		wait.notifyWaiters(dir);
-		await tick();
-		check("in-process notify wakes wait without polling", notifiedRows !== undefined && notifiedRows.some((r) => r.runId === "live" && r.status === "completed"), String(notifiedRows && notifiedRows.length));
-		await pending;
-		check("notify wait sees completed child", notifiedRows.some((r) => r.runId === "live" && r.status === "completed"));
-		check("notify wait releases resources", wait.waitDebugState().waiters === 0, JSON.stringify(wait.waitDebugState()));
-	}
-
-	{
-		const dir = waitCase("all");
-		waitRecord(dir, "parent", "a", "thinking");
-		waitRecord(dir, "parent", "b", "thinking");
-		let resolved = false;
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, pollMs: 10000 }).then((rows) => {
-			resolved = true;
-			return rows;
-		});
-		await tick();
-		waitRecord(dir, "parent", "a", "completed");
-		wait.notifyWaiters(dir);
-		await tick();
-		await tick();
-		check("wait-for-all stays pending after first child", resolved === false);
-		waitRecord(dir, "parent", "b", "completed");
-		wait.notifyWaiters(dir);
-		await pending;
-		check("wait-for-all returns after last child", resolved === true);
-	}
-
-	{
-		const dir = waitCase("targets-any");
-		waitRecord(dir, "parent", "a", "thinking");
-		waitRecord(dir, "parent", "b", "thinking");
-		waitRecord(dir, "parent", "c", "thinking");
-		let resolved = false;
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, pollMs: 10000, targets: ["a", "b"], mode: "any" }).then((rows) => {
-			resolved = true;
-			return rows;
-		});
-		await waitSleep(30);
-		waitRecord(dir, "parent", "c", "completed");
-		wait.notifyWaiters(dir);
-		await waitSleep(50);
-		check("any wait ignores unselected siblings", resolved === false);
-		waitRecord(dir, "parent", "b", "completed");
-		wait.notifyWaiters(dir);
-		const rows = await pending;
-		check("any wait resolves when one selected target finishes", resolved && rows.some((r) => r.runId === "b"));
-	}
-
-	{
-		const dir = waitCase("any-stale");
-		waitRecord(dir, "parent", "old", "completed");
-		waitRecord(dir, "parent", "live", "thinking");
-		const oldRow = registry.readRecords(dir).find((r) => r.runId === "old");
-		const stale = new Set([registry.executionResultKey(oldRow)]);
-		let resolved = false;
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, pollMs: 10000, mode: "any", excludeKeys: stale }).then((rows) => {
-			resolved = true;
-			return rows;
-		});
-		await waitSleep(30);
-		check("any wait ignores already-claimed finishes", resolved === false);
-		waitRecord(dir, "parent", "live", "completed");
-		wait.notifyWaiters(dir);
-		const rows = await pending;
-		check("any wait resolves on a newly finished run", resolved && rows.some((r) => r.runId === "live"));
-	}
-
-	{
-		const dir = waitCase("any-fresh");
-		waitRecord(dir, "parent", "new", "completed");
-		const rows = await wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, mode: "any" });
-		check("any wait still returns instantly for unclaimed finishes", rows.some((r) => r.runId === "new"));
-	}
-
-	{
-		const dir = waitCase("targets-all");
-		waitRecord(dir, "parent", "a", "thinking");
-		waitRecord(dir, "parent", "b", "thinking");
-		waitRecord(dir, "parent", "c", "thinking");
-		let resolved = false;
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, pollMs: 10000, targets: ["a", "b"], mode: "all" }).then(() => { resolved = true; });
-		await waitSleep(30);
-		waitRecord(dir, "parent", "a", "completed");
-		wait.notifyWaiters(dir);
-		await waitSleep(50);
-		check("all wait stays pending after one selected target", resolved === false);
-		waitRecord(dir, "parent", "b", "completed");
-		wait.notifyWaiters(dir);
-		await pending;
-		check("all wait resolves after the last selected target", resolved);
-	}
-
-	{
-		const dir = waitCase("targets-empty");
-		waitRecord(dir, "parent", "live", "thinking");
-		let emptyRows;
-		const emptyPending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, targets: ["missing"] }).then((rows) => { emptyRows = rows; });
-		await tick();
-		check("targeted wait with no matching rows returns immediately", emptyRows !== undefined, String(emptyRows && emptyRows.length));
-		check("targeted wait still returns the snapshot", emptyRows.some((r) => r.runId === "live"));
-		await emptyPending;
-	}
-
-	{
-		const dir = waitCase("poll");
-		waitRecord(dir, "parent", "polled", "thinking");
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 3000, pollMs: 50 });
-		setTimeout(() => {
-			waitRecord(dir, "parent", "polled", "completed");
-		}, 40);
-		const rows = await pending;
-		check("poll notices a foreign record change", rows.some((r) => r.runId === "polled" && r.status === "completed"));
-	}
-
-	{
-		const dir = waitCase("abort");
-		waitRecord(dir, "parent", "abort-me", "thinking");
-		const ac = new AbortController();
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000, signal: ac.signal, pollMs: 10000 });
-		ac.abort();
-		let abortThrew = false;
-		try {
-			await pending;
-		} catch (error) {
-			abortThrew = error instanceof Error && error.message.includes("aborted");
-		}
-		check("abort rejects wait", abortThrew);
-		check("abort releases waiters", wait.waitDebugState().waiters === 0, JSON.stringify(wait.waitDebugState()));
-	}
-
-	{
-		const dir = waitCase("zero");
-		waitRecord(dir, "parent", "still-running", "thinking");
-		let zeroRows;
-		const zeroPending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 0 }).then((rows) => { zeroRows = rows; });
-		await tick();
-		check("timeout 0 does not wait", zeroRows !== undefined && zeroRows.some((r) => r.status === "thinking"), String(zeroRows && zeroRows.length));
-		await zeroPending;
-	}
-
-	{
-		const dir = waitCase("timeout");
-		waitRecord(dir, "parent", "slow", "thinking");
-		// Monotonic clock: wall clocks jump backwards under VMs and freezes
-		// only inflate the reading, so the lower bound is exact either way.
-		const started = performance.now();
-		const rows = await wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 300, pollMs: 10000 });
-		const elapsed = performance.now() - started;
-		check("positive timeout waits instead of returning instantly", elapsed >= 250, String(elapsed));
-		check("positive timeout returns the running snapshot", rows.some((r) => r.runId === "slow" && r.status === "thinking"), String(elapsed));
-		check("timeout releases the waiter", wait.waitDebugState().waiters === 0, JSON.stringify(wait.waitDebugState()));
-	}
-
-	{
-		const dir = waitCase("dead-pid");
-		waitRecord(dir, "parent", "ghost", "thinking", { pid: 2147483647 });
-		let ghostRows;
-		const ghostPending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 5000 }).then((rows) => { ghostRows = rows; });
-		await tick();
-		const ghost = ghostRows && ghostRows.find((r) => r.runId === "ghost");
-		check("dead pid treated as terminal without waiting", ghostRows !== undefined && ghost && ghost.status === "failed", ghost && ghost.status);
-		await ghostPending;
-	}
-
-	{
-		const dir = waitCase("dead-while");
-		const child = spawnProcess("sleep", ["30"], { stdio: "ignore" });
-		waitRecord(dir, "parent", "live-pid", "thinking", { pid: child.pid });
-		const pending = wait.waitUntilSubagentsIdle(dir, "parent", { timeoutMs: 3000, pollMs: 50 });
-		await tick();
-		await tick();
-		child.kill("SIGKILL");
-		await new Promise((resolveWait) => child.once("close", resolveWait));
-		const rows = await pending;
-		const live = rows.find((r) => r.runId === "live-pid");
-		check("dead pid during wait is noticed by poll", live && live.status === "failed", live && live.status);
-	}
 
 	// --- incremental check results ---
 	const checkAgentDir = path.join(sandbox, "check-agent");
@@ -1254,16 +999,10 @@ function check(name, cond, extra) {
 		check("first check returns first result", firstText.includes("first result"), firstText);
 		check("first check reports second running", firstText.includes("second") && firstText.includes("still running"), firstText);
 
-		const finishTimer = setTimeout(() => {
-			registry.saveRecord(checkAgentDir, checkRecord("second", "completed", { latestText: "second result" }));
-		}, 50);
-		const waitStarted = Date.now();
-		await checkTools.get("wait_subagents").execute("check-2-wait", { timeoutMs: 1000 }, undefined, undefined, {});
+		registry.saveRecord(checkAgentDir, checkRecord("second", "completed", { latestText: "second result" }));
 		const secondCheck = await checkTool.execute("check-2", {}, undefined, undefined, {});
-		clearTimeout(finishTimer);
 		const secondText = secondCheck.content[0].text;
 		check("second check returns newly finished result", secondText.includes("second result"), secondText);
-		check("second check returns before timeout once child finishes", Date.now() - waitStarted < 800, String(Date.now() - waitStarted));
 		check("second check omits previously delivered result", !secondText.includes("first result"), secondText);
 		const thirdCheck = await checkTool.execute("check-3", {}, undefined, undefined, {});
 		const thirdText = thirdCheck.content[0].text;
@@ -1286,37 +1025,40 @@ function check(name, cond, extra) {
 		check("root observation keeps direct parent ownership", registry.readRecords(checkAgentDir).find((r) => r.runId === "owner-grand")?.resultsDelivered !== true);
 		check("check persists observed descendant keys", rootOwnershipCheck.details.seenDescendantResults.length === 1);
 
-		// A finished grandchild whose parent already settled cannot resume: no live claimant.
-		let descendantSendError;
+		// A finished grandchild whose parent already settled is still resumable:
+		// parent settled means alive, not dead. Resume wakes a fresh process.
+		// Use dedicated records so the cancel here cannot alter owner-grand's
+		// result-ownership assertions below.
+		registry.saveRecord(checkAgentDir, checkRecord("settled-parent", "completed", { latestText: "settled parent done", resultsDelivered: true }));
+		registry.saveRecord(checkAgentDir, mk("settled-child", "settled-parent", {
+			rootRunId: "check-parent", depth: 2, status: "completed", latestText: "settled child done", resultsDelivered: true,
+		}));
+		const savedDescCmd = process.env.PI_SUBAGENT_COMMAND;
+		process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
+		let descendantSendResult, descendantSendError;
 		try {
-			await checkTools.get("send_to_subagent").execute("send-descendant", { target: "owner-grand", message: "hello" }, undefined, undefined, {});
+			descendantSendResult = await checkTools.get("send_to_subagent").execute("send-descendant", { target: "settled-child", message: "hello" }, undefined, undefined, { cwd: sandbox, scopedModels: [], ui: {} });
 		} catch (error) { descendantSendError = error; }
-		check("terminal descendant send refused when parent settled", /cannot resume .* already /i.test(descendantSendError?.message ?? ""), descendantSendError?.message);
+		finally {
+			if (savedDescCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
+			else process.env.PI_SUBAGENT_COMMAND = savedDescCmd;
+		}
+		check("terminal descendant resumes even when parent settled", descendantSendResult?.content[0].text.includes("Resumed"), descendantSendError?.message ?? descendantSendResult?.content[0].text);
+		await checkTools.get("cancel_subagent").execute("send-descendant-cancel", { target: "settled-child" }, undefined, undefined, {});
 
-		// Targeted checks: an explicit target list, and any/all waiting.
+		// Targeted checks: explicit target list, direct body collects once.
 		registry.saveRecord(checkAgentDir, checkRecord("bystander", "completed", { latestText: "bystander result" }));
 		registry.saveRecord(checkAgentDir, checkRecord("target-a", "thinking"));
 		registry.saveRecord(checkAgentDir, checkRecord("target-b", "thinking"));
-		const anyWait = checkTools.get("wait_subagents").execute("check-any", { targets: ["target-a", "target-b"], mode: "any", timeoutMs: 2000 }, undefined, undefined, {});
-		setTimeout(() => registry.saveRecord(checkAgentDir, checkRecord("target-b", "completed", { latestText: "target-b done" })), 30);
-		const anyResult = await anyWait;
-		check("targeted any wait returns on the first finish", anyResult.content[0].text.includes("target-b"), anyResult.content[0].text);
-		check("targeted wait omits unselected children", !anyResult.content[0].text.includes("bystander"), anyResult.content[0].text);
-		check("targeted wait does not leak bodies", !anyResult.content[0].text.includes("target-b done"), anyResult.content[0].text);
+		const targetedCheck = await checkTool.execute("check-targeted", { targets: ["target-a", "target-b"] }, undefined, undefined, {});
+		check("targeted check omits unselected children", !targetedCheck.content[0].text.includes("bystander"), targetedCheck.content[0].text);
+		check("targeted check reports running targets", targetedCheck.content[0].text.includes("target-a") && targetedCheck.content[0].text.includes("target-b") && targetedCheck.content[0].text.includes("still running"), targetedCheck.content[0].text);
+		registry.saveRecord(checkAgentDir, checkRecord("target-b", "completed", { latestText: "target-b done" }));
 		const anyBody = await checkTool.execute("check-any-body", { targets: ["target-a", "target-b"] }, undefined, undefined, {});
-		check("targeted check after wait delivers body", anyBody.content[0].text.includes("target-b done"), anyBody.content[0].text);
+		check("targeted check delivers finished body", anyBody.content[0].text.includes("target-b done"), anyBody.content[0].text);
 		registry.saveRecord(checkAgentDir, checkRecord("target-a", "completed", { latestText: "target-a done" }));
-		await checkTools.get("wait_subagents").execute("check-all-wait", { targets: ["target-a"], mode: "all", timeoutMs: 2000 }, undefined, undefined, {});
 		const allResult = await checkTool.execute("check-all", { targets: ["target-a"] }, undefined, undefined, {});
-		check("targeted all wait resolves on the selected target", allResult.content[0].text.includes("target-a done"), allResult.content[0].text);
-		registry.saveRecord(checkAgentDir, checkRecord("timeout-target", "thinking"));
-		const timeoutStarted = performance.now();
-		const timeoutResult = await checkTools.get("wait_subagents").execute("check-timeout", { targets: ["timeout-target"], mode: "all", timeoutMs: 300 }, undefined, undefined, {});
-		const timeoutElapsed = performance.now() - timeoutStarted;
-		check("targeted wait waits instead of returning instantly", timeoutElapsed >= 250, String(timeoutElapsed));
-		check("targeted wait times out with the running snapshot", timeoutResult.content[0].text.includes("timeout-target") && timeoutResult.content[0].text.includes("running"), timeoutResult.content[0].text);
-		registry.saveRecord(checkAgentDir, checkRecord("timeout-target", "completed", { latestText: "timed-out target done" }));
-		await checkTool.execute("check-timeout-cleanup", {}, undefined, undefined, {});
+		check("targeted check delivers the selected target", allResult.content[0].text.includes("target-a done"), allResult.content[0].text);
 		let unknownTargetError;
 		try { await checkTool.execute("check-unknown", { targets: ["not-a-real-subagent"] }, undefined, undefined, {}); } catch (error) { unknownTargetError = error; }
 		check("unknown check target rejected", unknownTargetError?.message.includes("No subagent matches"), unknownTargetError?.message);
@@ -1339,11 +1081,10 @@ function check(name, cond, extra) {
 		try {
 			await checkTools.get("send_to_subagent").execute("send-path-deep", { target: "/path-direct/path-grand", message: "hello" }, undefined, undefined, {});
 		} catch (error) { pathDeepSendError = error; }
-		check("terminal path send refused when parent settled", /cannot resume .* already /i.test(pathDeepSendError?.message ?? ""), pathDeepSendError?.message);
+		check("terminal path send resolves before session context check", pathDeepSendError?.message.includes("retry with session context"), pathDeepSendError?.message);
 		let pathUnknownError;
-		const pathUnknownStarted = Date.now();
-		try { await checkTools.get("wait_subagents").execute("check-path-unknown", { targets: ["me/nope"], timeoutMs: 5000 }, undefined, undefined, {}); } catch (error) { pathUnknownError = error; }
-		check("unknown path rejected before waiting", pathUnknownError?.message.includes("No subagent matches") && Date.now() - pathUnknownStarted < 1000, `${pathUnknownError?.message} (${Date.now() - pathUnknownStarted}ms)`);
+		try { await checkTool.execute("check-path-unknown", { targets: ["me/nope"] }, undefined, undefined, {}); } catch (error) { pathUnknownError = error; }
+		check("unknown path rejected", pathUnknownError?.message.includes("No subagent matches"), pathUnknownError?.message);
 
 		// --- mesh transport: any node reaches any node (except self) ---
 		const meshAgentDir = path.join(sandbox, "mesh-agent");
@@ -1431,6 +1172,12 @@ function check(name, cond, extra) {
 		} catch (error) { upwardInterruptError = error; }
 		check("upward interrupt refuses with the line rule", upwardInterruptError?.message.includes("supervision line"), upwardInterruptError?.message);
 		check("refused upward interrupt still steers", await until(() => meshSends.child.some((s) => String(s.message.content).includes("stop up") && s.options && s.options.deliverAs === "steer")), JSON.stringify(meshSends.child.length));
+		// Failed target: a message meant for a crashed/errored node forwards to its parent.
+		const failedBase = meshSends.child.length;
+		registry.saveRecord(meshAgentDir, meshMk("mesh-failed", "mesh-child", { name: "failed-kid", depth: 2, status: "failed", error: "boom" }));
+		const failedReceipt = await meshSend.execute("mesh-forward-failed", { target: "/mesh-child/mesh-failed", message: "for failed kid" }, undefined, undefined, {});
+		check("failed target message forwards to parent", /forwarded/i.test(failedReceipt.content[0].text) && failedReceipt.content[0].text.includes("child"), failedReceipt.content[0].text);
+		check("forwarded message reaches the parent", await until(() => meshSends.child.slice(failedBase).some((s) => String(s.message.content).includes("for failed kid"))), JSON.stringify(meshSends.child.slice(failedBase).map((s) => String(s.message.content))));
 		// Interrupt to the root refuses: nobody stands above the root.
 		let rootInterruptError;
 		try {
@@ -1654,25 +1401,12 @@ function check(name, cond, extra) {
 			await registry.clearRecordCancellation(meshAgentDir, runId);
 			registry.saveRecord(meshAgentDir, meshMk(runId, "mesh-child", { name, depth: 2, status: "completed", latestText: text }));
 		};
-		// 1. A mesh settle notice wakes a check wait faster than the registry poll (250ms) ever could.
+		// 1. A settled child result is collectable by its direct parent.
 		const childCheck = meshTools.child.get("check_subagents");
-		const nephewWait = meshTools.child.get("wait_subagents").execute("settle-wait", { targets: ["me/mesh-nephew"], mode: "all", timeoutMs: 5000 }, undefined, undefined, {});
-		// The settled notice wakes the waiter event-driven: with the default
-		// 250ms poll interval, resolution within a wall-free flush proves
-		// the wake path, not the poll tick, delivered it (clocks play no part).
-		let nephewResolved = false;
-		void nephewWait.then(() => { nephewResolved = true; });
-		await tick();
 		await completeMesh("mesh-nephew", "nephew", "nephew done");
-		void spawn.notifyParentSettled(meshAgentDir, registry.readRecords(meshAgentDir).find((r) => r.runId === "mesh-nephew"));
-		// Wall-free flush: socket delivery takes a few macrotask hops, still
-		// far short of the 250ms poll interval, so resolution proves the wake.
-		for (let i = 0; i < 50 && !nephewResolved; i++) await tick();
-		check("mesh settle wakes check wait before the poll interval", nephewResolved === true);
-		const nephewResult = await nephewWait;
-		check("mesh settle wakes with short status", nephewResult.content[0].text.includes("nephew") && !nephewResult.content[0].text.includes("nephew done"), nephewResult.content[0].text.slice(0, 200));
-		const nephewBody = await childCheck.execute("settle-wait-body", { targets: ["me/mesh-nephew"] }, undefined, undefined, {});
-		check("mesh settle delivers the result", nephewBody.content[0].text.includes("nephew done"), nephewBody.content[0].text.slice(0, 200));
+		await spawn.notifyParentSettled(meshAgentDir, registry.readRecords(meshAgentDir).find((r) => r.runId === "mesh-nephew"));
+		const nephewBody = await childCheck.execute("settle-body", { targets: ["me/mesh-nephew"] }, undefined, undefined, {});
+		check("mesh child result delivers to its direct parent", nephewBody.content[0].text.includes("nephew done"), nephewBody.content[0].text.slice(0, 200));
 		// 2. Ancestor observation is read-only; the direct parent still claims exactly once.
 		const parentCheck = meshTools.parent.get("check_subagents");
 		const ancestorView = await parentCheck.execute("settle-ancestor", { targets: ["/mesh-child/mesh-grand"] }, undefined, undefined, {});
@@ -1690,9 +1424,6 @@ function check(name, cond, extra) {
 		const siblingView = await grandCheck.execute("settle-sibling", { targets: ["../mesh-aunt"] }, undefined, undefined, {});
 		check("sibling check shows read-only non-descendant", siblingView.content[0].text.includes("aunt done") && siblingView.content[0].text.includes("read-only") && !siblingView.content[0].text.includes("read-only descendant"), siblingView.content[0].text);
 		check("sibling observation claims nothing", registry.readRecords(meshAgentDir).find((r) => r.runId === "mesh-aunt")?.resultsDelivered !== true);
-		// 4. any-wait resolves on an absolute path target.
-		const anyPath = await meshTools.parent.get("wait_subagents").execute("settle-any", { targets: ["/mesh-child/mesh-rgrand"], mode: "any", timeoutMs: 2000 }, undefined, undefined, {});
-		check("any wait resolves on absolute path target", anyPath.content[0].text.includes("rgrand"), anyPath.content[0].text);
 		for (const handlers of Object.values(meshHandlers)) await handlers.get("session_shutdown")?.({}, { mode: "rpc" });
 		process.env.PI_CODING_AGENT_DIR = checkAgentDir;
 
@@ -1974,9 +1705,9 @@ function check(name, cond, extra) {
 
 	// --- capability narrowing ---
 	const inheritedTools = spawn.resolveChildTools(undefined, ["read", "spawn_agent", "read"]);
-	check("omitted tools inherit active tools plus wait", JSON.stringify(inheritedTools) === JSON.stringify(["read", "spawn_agent", "wait_subagents"]), JSON.stringify(inheritedTools));
+	check("omitted tools inherit active tools exactly", JSON.stringify(inheritedTools) === JSON.stringify(["read", "spawn_agent"]), JSON.stringify(inheritedTools));
 	const narrowedTools = spawn.resolveChildTools(["read"], ["read", "bash", "spawn_agent"]);
-	check("explicit tools narrow but keep wait", JSON.stringify(narrowedTools) === JSON.stringify(["read", "wait_subagents"]), JSON.stringify(narrowedTools));
+	check("explicit tools narrow exactly", JSON.stringify(narrowedTools) === JSON.stringify(["read"]), JSON.stringify(narrowedTools));
 	check("explicit empty tools stays empty", spawn.resolveChildTools([], ["read", "spawn_agent"]).length === 0);
 	for (const [label, tools] of [["blank", ["  "]], ["surrounding whitespace", [" read"]], ["comma", ["read,bash"]], ["control", ["read\n"]]]) {
 		let threw = false;
@@ -1987,7 +1718,7 @@ function check(name, cond, extra) {
 	try { spawn.resolveChildTools(["read", "write"], ["read"]); } catch (error) { escalationThrew = String(error).includes("subset"); }
 	check("explicit tools cannot add a parent-inactive tool", escalationThrew);
 	const safeSubset = spawn.resolveChildTools(["read"], ["read", "bad,parent-tool"]);
-	check("excluded unserializable parent tool does not block a subset", JSON.stringify(safeSubset) === JSON.stringify(["read", "wait_subagents"]), JSON.stringify(safeSubset));
+	check("excluded unserializable parent tool does not block a subset", JSON.stringify(safeSubset) === JSON.stringify(["read"]), JSON.stringify(safeSubset));
 	check("empty model scope keeps legacy model selection", spawn.resolveChildModel("fuzzy-model", []) === "fuzzy-model");
 	const modelScope = [{ provider: "one", id: "shared" }, { provider: "two", id: "other" }];
 	check("scoped bare model canonicalized", spawn.resolveChildModel("OTHER", modelScope) === "two/other");
@@ -2184,7 +1915,7 @@ function check(name, cond, extra) {
 	check("fake output captured", polled && polled.latestText === "fake done", polled && `${polled.latestText} :: ${polled.error}`);
 	check("usage captured", polled && polled.usage.input === 10, polled && `${JSON.stringify(polled.usage)} :: ${polled.error}`);
 	const inheritedArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${rec1.runId}.json`), "utf8"));
-	check("omitted tools become a child CLI allowlist", inheritedArgs[inheritedArgs.indexOf("--tools") + 1] === "read,spawn_agent,wait_subagents", JSON.stringify(inheritedArgs));
+	check("omitted tools become a child CLI allowlist", inheritedArgs[inheritedArgs.indexOf("--tools") + 1] === "read,spawn_agent", JSON.stringify(inheritedArgs));
 	check("empty model scope emits no --models flag", !inheritedArgs.includes("--models"), JSON.stringify(inheritedArgs));
 	for (let i = 0; i < 80 && !settled.includes("completed"); i++) await new Promise((r) => setTimeout(r, 25));
 	check("onSettled fired", settled.includes("completed"), JSON.stringify(settled));
@@ -2226,6 +1957,18 @@ function check(name, cond, extra) {
 		}
 		check("settle lingers with live descendants", lingering?.status === "completed" && lingering?.pid !== undefined && registry.isProcessAlive(lingering?.pid),
 			JSON.stringify({ status: lingering?.status, pid: lingering?.pid }));
+		// A settled parent with live children is still alive: deliver over its live
+		// channel instead of killing and respawning it (killing would break the subtree).
+		const lingerPid = lingering?.pid;
+		const liveWake = await spawn.sendSubagentMessage(lingering, "wake again");
+		check("settled parent with live children accepts a live message", liveWake === "live", String(liveWake));
+		let woke;
+		for (let i = 0; i < 100; i++) {
+			woke = registry.readRecords(lingerDir).find((r) => r.runId === lingerParent.runId);
+			if (woke?.status === "completed" && woke.latestText === "steered: wake again") break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		check("settled parent runs the message in the same process", woke?.latestText === "steered: wake again" && woke?.pid === lingerPid, JSON.stringify({ text: woke?.latestText, pid: woke?.pid, before: lingerPid }));
 		// Draining the subtree reaps the idler via the exported helper.
 		registry.saveRecord(lingerDir, mk("linger-child", lingerParent.runId, { rootRunId: "parent", status: "completed", depth: 2 }));
 		spawn.reapOwnedIfDrained(lingerDir);
@@ -2289,7 +2032,7 @@ function check(name, cond, extra) {
 		await new Promise((r) => setTimeout(r, 25));
 	}
 	const narrowedArgs = JSON.parse(fs.readFileSync(path.join(fakeArgsDir, `${narrowedRec.runId}.json`), "utf8"));
-	check("explicit tools remove recursive spawn when excluded", narrowedArgs[narrowedArgs.indexOf("--tools") + 1] === "read,wait_subagents", JSON.stringify(narrowedArgs));
+	check("explicit tools remove recursive spawn when excluded", narrowedArgs[narrowedArgs.indexOf("--tools") + 1] === "read", JSON.stringify(narrowedArgs));
 
 	const scopedRec = await spawn.startSubagent(
 		{ task: "scoped", name: "scoped-other", model: "allowed" },
@@ -3124,6 +2867,7 @@ function check(name, cond, extra) {
 			registerCommand: () => {},
 			registerTool: (tool) => tools.set(tool.name, tool),
 			getFlag: () => undefined,
+			getActiveTools: () => [],
 			sendMessage: async () => {},
 			sendUserMessage: async () => {},
 		});
@@ -3272,20 +3016,27 @@ function check(name, cond, extra) {
 			check("stale marker is dropped", registry.readReloadInterrupted(agentDir, "stale-run") === undefined);
 			await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}
-		// Resume is refused when the record's parent already settled: the result
-		// would have no live claimant, so continuing wastes a turn.
+		// A settled parent does not block resuming its child: the parent is alive
+		// (or resumable in turn), not a dead end. Resume wakes a fresh process.
 		{
-			const agentDir = rlUse("refuse");
+			const agentDir = rlUse("settled-parent-resume");
 			const session = "refuse-session";
 			registry.saveRecord(agentDir, mk("ref-parent", session, { rootRunId: session, status: "completed", latestText: "parent done" }));
 			registry.saveRecord(agentDir, mk("ref-child", "ref-parent", { rootRunId: session, status: "completed", latestText: "child done" }));
 			const ext = rlBoot();
 			await ext.handlers.get("session_start")({}, rlStartCtx(session));
-			let refuseError = "";
+			const savedCmd = process.env.PI_SUBAGENT_COMMAND;
+			process.env.PI_SUBAGENT_COMMAND = path.join(HERE, "fake-pi.cjs");
+			let sendResult, sendError;
 			try {
-				await ext.tools.get("send_to_subagent").execute("refuse-send", { target: "ref-child", message: "again" }, undefined, undefined, { cwd: sandbox, scopedModels: [], ui: {} });
-			} catch (error) { refuseError = String((error && error.message) || error); }
-			check("resume refused when parent settled", /cannot resume .* already /i.test(refuseError), refuseError);
+				sendResult = await ext.tools.get("send_to_subagent").execute("resume-send", { target: "ref-child", message: "again" }, undefined, undefined, { cwd: sandbox, scopedModels: [], ui: {} });
+			} catch (error) { sendError = error; }
+			finally {
+				if (savedCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
+				else process.env.PI_SUBAGENT_COMMAND = savedCmd;
+			}
+			check("resume allowed when parent settled", sendResult?.content[0].text.includes("Resumed ref-child"), sendError?.message ?? sendResult?.content[0].text);
+			await ext.tools.get("cancel_subagent").execute("resume-cancel", { target: "ref-child" }, undefined, undefined, {});
 			await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}
 		// Teardown of a settled session spares its live subtree: the harness
@@ -3410,7 +3161,7 @@ function check(name, cond, extra) {
 			});
 			check("tools wrap once collapse appears", tools.get("spawn_agent").__collapseWrapped === true);
 			check("wrap keeps execute", typeof tools.get("spawn_agent").execute === "function");
-			check("all subagent tools wrapped", ["spawn_agent", "check_subagents", "wait_subagents", "send_to_subagent", "cancel_subagent"]
+			check("all subagent tools wrapped", ["spawn_agent", "check_subagents", "send_to_subagent", "cancel_subagent"]
 				.every((name) => tools.get(name)?.__collapseWrapped === true));
 		} finally {
 			if (slotPrev === undefined) delete globalThis.__collapseWrapTool;
@@ -3418,43 +3169,26 @@ function check(name, cond, extra) {
 		}
 	}
 
-	// --- check/wait split: wait syncs short, check claims bodies ---
+	// --- wait_subagents removed: check is the only read path ---
 	{
 		const splitDir = fs.mkdtempSync(path.join(os.tmpdir(), "split-perm-"));
 		const splitTools = new Map();
 		const splitHandlers = new Map();
-		let splitActive = ["spawn_agent", "check_subagents", "send_to_subagent", "cancel_subagent", "wait_subagents"];
-		subagentsExtension({ registerFlag: () => {}, on: (e, h) => splitHandlers.set(e, h), registerMessageRenderer: () => {}, registerCommand: () => {}, registerTool: (tool) => splitTools.set(tool.name, tool), getFlag: () => undefined, getActiveTools: () => [...splitActive], setActiveTools: (n) => { splitActive = [...n]; }, getSettings: () => ({}), sendMessage: async () => {}, sendUserMessage: async () => {} });
-		check("wait_subagents registered", splitTools.has("wait_subagents"));
-		check("check has no wait/mode/timeout", !("wait" in (splitTools.get("check_subagents").parameters.properties || {})), JSON.stringify(Object.keys(splitTools.get("check_subagents").parameters.properties || {})));
-		check("wait has mode/timeout", "mode" in (splitTools.get("wait_subagents").parameters.properties || {}) && "timeoutMs" in (splitTools.get("wait_subagents").parameters.properties || {}));
+		subagentsExtension({ registerFlag: () => {}, on: (e, h) => splitHandlers.set(e, h), registerMessageRenderer: () => {}, registerCommand: () => {}, registerTool: (tool) => splitTools.set(tool.name, tool), getFlag: () => undefined, getActiveTools: () => ["spawn_agent", "check_subagents", "send_to_subagent", "cancel_subagent"], setActiveTools: () => { throw new Error("session_start must not toggle tools"); }, getSettings: () => ({}), sendMessage: async () => {}, sendUserMessage: async () => {} });
+		check("wait_subagents is not registered", !splitTools.has("wait_subagents"), [...splitTools.keys()].join(","));
+		check("check has no wait/mode/timeout", !("wait" in (splitTools.get("check_subagents").parameters.properties || {})) && !("mode" in (splitTools.get("check_subagents").parameters.properties || {})) && !("timeoutMs" in (splitTools.get("check_subagents").parameters.properties || {})), JSON.stringify(Object.keys(splitTools.get("check_subagents").parameters.properties || {})));
 		process.env.PI_CODING_AGENT_DIR = splitDir;
 		delete process.env.PI_SUBAGENT_RUN_ID;
 		delete process.env.PI_SUBAGENT_ROOT_ID;
-		splitActive = ["spawn_agent", "check_subagents", "send_to_subagent", "cancel_subagent", "wait_subagents"];
 		await splitHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "split-root", getBranch: () => [] }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
-		check("root hides wait", !splitActive.includes("wait_subagents"), splitActive.join(","));
 		process.env.PI_SUBAGENT_RUN_ID = "split-child";
 		process.env.PI_SUBAGENT_ROOT_ID = "split-root";
 		process.env.PI_SUBAGENT_DEPTH = "1";
-		splitActive = ["spawn_agent", "check_subagents", "send_to_subagent", "cancel_subagent"];
 		await splitHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "split-child", getBranch: () => [] }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
-		check("non-root shows wait", splitActive.includes("wait_subagents"), splitActive.join(","));
 		delete process.env.PI_SUBAGENT_DEPTH;
 		delete process.env.PI_SUBAGENT_RUN_ID;
 		delete process.env.PI_SUBAGENT_ROOT_ID;
-		process.env.PI_CODING_AGENT_DIR = splitDir;
-		await splitHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "split-p", getBranch: () => [] }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false });
-		const mkSplit = (runId, status, extra = {}) => ({ version: 1, runId, parentRunId: "split-p", rootRunId: "split-p", sessionId: runId, name: runId, task: "t", cwd: "/tmp", model: "prov/m", thinking: "off", depth: 1, maxDepth: 3, status, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 }, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...extra });
-		registry.saveRecord(splitDir, mkSplit("s1", "completed", { latestText: "SECRET" }));
-		const w = await splitTools.get("wait_subagents").execute("w", { targets: ["s1"] }, undefined, undefined, {});
-		check("wait short no body", w.content[0].text.includes("s1") && !w.content[0].text.includes("SECRET"), w.content[0].text);
-		check("wait does not claim", registry.readRecords(splitDir).find((r) => r.runId === "s1")?.resultsDelivered !== true);
-		const c = await splitTools.get("check_subagents").execute("c", { targets: ["s1"] }, undefined, undefined, {});
-		check("check delivers after wait", c.content[0].text.includes("SECRET"), c.content[0].text);
-		let legacyErr;
-		try { await splitTools.get("check_subagents").execute("c2", { targets: ["s1"], wait: true }, undefined, undefined, {}); } catch (e) { legacyErr = e; }
-		check("legacy wait rejected", /wait_subagents/i.test(legacyErr?.message ?? ""), legacyErr?.message);
+		check("wait.ts is gone", !fs.existsSync(path.join(HERE, "wait.ts")));
 		process.env.PI_CODING_AGENT_DIR = checkAgentDir;
 		fs.rmSync(splitDir, { recursive: true, force: true });
 	}

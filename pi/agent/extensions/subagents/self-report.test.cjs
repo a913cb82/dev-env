@@ -107,14 +107,14 @@ function assistantMessage(text, msgUsage) {
 	check("missing text falls back", self.summarizeSettleEvent({ outcome: "completed", context: { contextMessages: [{ role: "user", content: [] }] } }).finalText === "(no output)");
 	check("malformed event survives", self.summarizeSettleEvent({}).status === "completed" && self.summarizeSettleEvent({}).usage.input === 0);
 
-	// --- finalizeOwnRun: upsert own completion, pid cleared ---
+	// --- finalizeOwnRun: upsert own completion, keep pid for liveness ---
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "self-report-"));
 	registry.saveRecord(dir, makeRecord({ runId: "g1", parentRunId: "p1", status: "running", pid: 123456 }));
 	const written = self.finalizeOwnRun(dir, "g1", { status: "completed", finalText: "grand done", usage: { ...usage, input: 7 } });
 	const g1 = registry.readRecords(dir).find((r) => r.runId === "g1");
 	check("finalize writes completion", written === "written" && g1?.status === "completed" && g1?.latestText === "grand done" && g1?.usage.input === 7,
 		JSON.stringify({ written, status: g1?.status, text: g1?.latestText }));
-	check("finalize clears the exiting pid", g1?.pid === undefined, String(g1?.pid));
+	check("finalize keeps the exiting pid for lingering detection", g1?.pid === 123456, String(g1?.pid));
 	check("finalize stamps finish", typeof g1?.finishedAt === "string", g1?.finishedAt);
 	registry.saveRecord(dir, makeRecord({ runId: "done1", parentRunId: "p1", status: "completed", latestText: "old" }));
 	check("finalize overwrites with the latest settle", self.finalizeOwnRun(dir, "done1", { status: "completed", finalText: "newer", usage: { ...usage } }) === "written"
@@ -178,6 +178,20 @@ function assistantMessage(text, msgUsage) {
 	registry.saveRecord(wakeDir, makeRecord({ runId: "fullg", parentRunId: "fullp", status: "completed" }));
 	check("full gate skips the wake", (await self.maybeWakeParent({ agentDir: wakeDir, ownRunId: "fullg", canLaunch: () => false, buildContext: wakeCtx })) === "gate-full"
 		&& registry.readRecords(wakeDir).find((r) => r.runId === "fullp")?.status === "completed");
+	// A failed parent cannot receive: wake forwards to the nearest healthy ancestor.
+	registry.saveRecord(wakeDir, makeRecord({ runId: "gp", parentRunId: "root", name: "grandparent", status: "completed", latestText: "gp done" }));
+	registry.saveRecord(wakeDir, makeRecord({ runId: "fp", parentRunId: "gp", name: "failed-parent", status: "failed", error: "boom" }));
+	registry.saveRecord(wakeDir, makeRecord({ runId: "fg", parentRunId: "fp", name: "failed-grandchild", status: "completed", latestText: "fg done" }));
+	const forwardedWake = await self.maybeWakeParent({ agentDir: wakeDir, ownRunId: "fg", canLaunch: () => true, buildContext: wakeCtx });
+	check("failed parent wake forwards upward", forwardedWake === "resumed", forwardedWake);
+	let gpRecord;
+	for (let i = 0; i < 200; i++) {
+		gpRecord = registry.readRecords(wakeDir).find((r) => r.runId === "gp");
+		if (gpRecord && gpRecord.status === "completed" && (gpRecord.latestText ?? "").includes("fake done")) break;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	check("forwarded wake runs the grandparent", gpRecord?.latestText?.includes("fake done"), gpRecord && gpRecord.latestText);
+	check("failed parent is never resumed", registry.readRecords(wakeDir).find((r) => r.runId === "fp")?.status === "failed");
 	delete process.env.PI_SUBAGENT_COMMAND;
 
 	console.log(failures === 0 ? "\nAll self-report tests passed." : `\n${failures} self-report test(s) failed.`);

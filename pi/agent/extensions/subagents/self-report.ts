@@ -1,17 +1,19 @@
 import { isProcessAlive, isTerminalStatus, readRecords, saveRecord } from "./registry.ts";
 export { shouldSkipOwnerWrite } from "./registry.ts";
-import { resumeSubagent, type SpawnContext } from "./spawn-agent.ts";
+import type { SpawnContext } from "./spawn-agent.ts";
+import { deliverMessage } from "./delivery.ts";
 import { EMPTY_USAGE, type AgentRecord, type UsageSummary } from "./types.ts";
 
-/** Self-reported completion for subagents whose parent already settled.
+/** Self-reported completion for orphaned subagents.
  *
- * A settled owner's process is reaped, so its monitors die with it: without
- * self-reporting, a grandchild that outlives its parent would rot into a fake
- * failure nobody can collect. Instead the session finalizes its own record at
- * `agent_before_settle` (when no live owner can do it) and wakes its parent
- * with the result. The woken parent collects the result as the direct owner,
- * reacts, and re-settles; the chain climbs until a live session owns the turn.
- * Ownership and claiming never move: no adoption, no promotion illusion.
+ * A healthy parent process owns our monitor, even when its session has settled
+ * (a settled parent with live descendants lingers, and its monitor keeps
+ * waking it when direct children finish). Only when that parent cannot
+ * receive — failed/crashed or its process is gone — does no live monitor own
+ * this turn. Then the session finalizes its own record at settle and wakes
+ * the nearest healthy ancestor (or resumes a settled parent from transcript,
+ * because process liveness is only an optimisation, never part of the
+ * semantics). Ownership and claiming never move.
  */
 
 export type SelfSettleStatus = "completed" | "failed" | "cancelled";
@@ -86,9 +88,11 @@ export function summarizeSettleEvent(event: SettleEventLike): SettleSummary {
 }
 
 /** Write our own terminal record: status, text, exact usage, finish stamp.
- * The exiting process clears its pid. Always overwrites: this settle is the
- * freshest data, and a stale owner monitor must not win (it skips terminal
- * on-disk records via shouldSkipOwnerWrite). Returns "written" or "missing". */
+ * Keeps the pid until the process actually exits (the parent monitor clears
+ * it); it proves this settled session is still alive for in-place wakes.
+ * Always overwrites: this settle is the freshest data, and a stale owner
+ * monitor must not win (it skips terminal on-disk records). Returns
+ * "written" or "missing". */
 export function finalizeOwnRun(agentDir: string, runId: string, summary: SettleSummary): "written" | "missing" {
 	const current = readRecords(agentDir).find((record) => record.runId === runId);
 	if (!current) return "missing";
@@ -106,8 +110,6 @@ export function finalizeOwnRun(agentDir: string, runId: string, summary: SettleS
 				: (current.error ?? (summary.status === "cancelled" ? "Subagent was aborted" : "Subagent failed")),
 		finishedAt: current.finishedAt ?? now,
 		updatedAt: now,
-		pid: undefined,
-		pidStartTime: undefined,
 	});
 	return "written";
 }
@@ -127,24 +129,52 @@ export interface WakeDeps {
  * parent owns its turn (its monitor and mesh server are up, so the owner
  * path delivers), and resuming it too would run two writers on one session.
  * Only a settled parent with no live process is resumed. */
-export async function maybeWakeParent(deps: WakeDeps): Promise<"resumed" | "parent-live" | "no-parent" | "missing" | "gate-full" | "resume-failed"> {
+export async function maybeWakeParent(deps: WakeDeps): Promise<"resumed" | "parent-live" | "forwarded" | "offline" | "no-parent" | "missing" | "gate-full" | "resume-failed"> {
 	const rows = readRecords(deps.agentDir);
 	const own = rows.find((record) => record.runId === deps.ownRunId);
 	if (!own) return "missing";
 	const parent = rows.find((record) => record.runId === own.parentRunId);
 	if (!parent) return "no-parent";
-	if (!isTerminalStatus(parent.status)) return "parent-live";
-	if (isProcessAlive(parent.pid)) return "parent-live";
-	if (!deps.canLaunch()) return "gate-full";
+	const forwarding = parent.status === "failed";
+	if (!forwarding && (!isTerminalStatus(parent.status) || (!!parent.pid && isProcessAlive(parent.pid)))) {
+		// The live parent process owns its turn: its monitor wakes it on our
+		// settle, so a second in-process wake would run two writers.
+		return "parent-live";
+	}
 	const wakeText =
 		`Subagent ${own.name} finished (${own.status}, run ${own.runId.slice(0, 8)}). ` +
 		`Use check_subagents to read its result.`;
+	let result;
 	try {
-		await resumeSubagent(parent, wakeText, deps.buildContext(parent), "steer");
+		result = await deliverMessage({
+			agentDir: deps.agentDir,
+			fromRunId: deps.ownRunId,
+			target: parent,
+			rootRunId: own.rootRunId,
+			text: wakeText,
+			mode: "steer",
+			meshWaitMs: 1500,
+			resume: { canLaunch: deps.canLaunch, buildContext: deps.buildContext },
+		});
 	} catch {
-		// A concurrent wake (or a mid-flight state change) already owns the
-		// parent turn; either way the result has a live claimant again.
-		return "resume-failed";
+		return "offline";
 	}
-	return "resumed";
+	switch (result.kind) {
+		case "root":
+		case "self":
+			return result.kind === "root" ? "forwarded" : "offline";
+		case "delivered":
+		case "queued":
+			return forwarding ? "forwarded" : "parent-live";
+		case "resumed":
+			return "resumed";
+		case "gate-full":
+			return "gate-full";
+		case "resume-failed":
+			return "resume-failed";
+		case "failed":
+		case "unreachable":
+		case "offline":
+			return "offline";
+	}
 }

@@ -10,23 +10,21 @@ import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { currentDepth, loadSettings, THINKING_LEVEL_VALUES } from "./config.ts";
 import { computeFlush, restoreCostFloor, type AttributedUsage, type CostFloor } from "./cost.ts";
-import { appendAgentMessage, drainPendingMessages, executionResultKey, getCachedRecords, isProcessAlive, isTerminalStatus, hideUncollectedRow, type UncollectedHideGate, listFooterDismissed, markFooterDismissed, markRecordResultState, pruneRecords, queuePendingMessage, readRecords, saveRecord, withRecordLock, markReloadInterrupted, readReloadInterrupted, listReloadInterrupted, clearReloadInterrupted, markMeshOffline, clearMeshOffline, readMeshOffline, type ReloadInterruptMarker } from "./registry.ts";
-import { deliverMeshMessage, startMeshServer, meshSocketDir, meshSocketPath, sanitizeRunId, sendMeshMessage, sweepStaleSockets, type MeshEnvelope, type MeshServer } from "./mesh.ts";
-import { notifyWaiters, waitUntilSubagentsIdle } from "./wait.ts";
+import { appendAgentMessage, drainPendingMessages, executionResultKey, getCachedRecords, isProcessAlive, isTerminalStatus, hideUncollectedRow, type UncollectedHideGate, listFooterDismissed, markFooterDismissed, markRecordResultState, pruneRecords, readRecords, saveRecord, withRecordLock, markReloadInterrupted, readReloadInterrupted, listReloadInterrupted, clearReloadInterrupted, markMeshOffline, clearMeshOffline, readMeshOffline, type ReloadInterruptMarker, forwardTargetForFailed, clearRecordPid } from "./registry.ts";
+import { startMeshServer, meshSocketDir, meshSocketPath, sanitizeRunId, sendMeshMessage, sweepStaleSockets, type MeshEnvelope, type MeshServer } from "./mesh.ts";
 import { SubagentStatusWidget } from "./widget.ts";
 import {
-	type SubagentSendChannel,
 	cancelSubagent,
 	gate,
 	killPidTree,
 	reapOwnedIfDrained,
-	meshSenderFor,
 	resumeSubagent,
 	sendSubagentMessage,
 	startSubagent,
 	terminateOwnedSubagents,
 } from "./spawn-agent.ts";
 import { descendantsOf, resolveAgentPath, uniqueSiblingName } from "./registry.ts";
+import { deliverMessage } from "./delivery.ts";
 import { finalizeOwnRun, maybeWakeParent, summarizeSettleEvent, type SettleEventLike } from "./self-report.ts";
 import type { AgentRecord, SubagentMessageMode, SubagentSettings, UsageSummary } from "./types.ts";
 import { normalizeMessageMode } from "./types.ts";
@@ -58,17 +56,6 @@ const CheckSchema = Type.Object({
 	targets: Type.Optional(Type.Array(Type.String(), {
 		description: "Tree path, name, run id, or session id. Omit for all of them. A path can be /a/b, me/child, or ../sibling.",
 	})),
-});
-
-const WaitSchema = Type.Object({
-	targets: Type.Optional(Type.Array(Type.String(), {
-		description: "Tree path, name, run id, or session id. Omit for all of them. A path can be /a/b, me/child, or ../sibling.",
-	})),
-	mode: Type.Optional(Type.String({
-		description: "all waits for every target. any returns at the first newly finished target. Default all.",
-		enum: ["any", "all"],
-	})),
-	timeoutMs: Type.Optional(Type.Integer({ description: "Max wait in ms (default 30000, max 300000)" })),
 });
 
 const CancelSchema = Type.Object({
@@ -122,6 +109,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		while (pendingCollapse.length > 0) pi.registerTool(wrap(pendingCollapse.pop()));
 	};
 	let runtime: RuntimeState | undefined;
+	/** A failed subagent session cannot receive work; its own record is the
+	 * authority on that even while a lingering process still holds child pipes. */
+	const ownRecordFailed = (): boolean => {
+		if (!runtime) return false;
+		try {
+			return getCachedRecords(getAgentDir()).find((record) => record.runId === runtime!.runId)?.status === "failed";
+		} catch {
+			return false;
+		}
+	};
+
 	let widget: SubagentStatusWidget | undefined;
 	let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
 	let deliveryRetryDelay = 1000;
@@ -237,8 +235,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	const formatResult = (record: AgentRecord, meta?: string): string =>
 		`### ${record.name} — ${record.status}${meta ? `\n${meta}` : ""}\n\n${resultBody(record)}`;
 	/** Re-read a record so send/cancel decisions use the latest on-disk state. */
-	const latestRecord = (record: AgentRecord): AgentRecord =>
-		getCachedRecords(getAgentDir()).find((item) => item.runId === record.runId) ?? record;
 	const senderName = (runId: string): string => {
 		if (runId === runtime?.rootRunId) return "root";
 		return getCachedRecords(getAgentDir()).find((record) => record.runId === runId)?.name ?? runId;
@@ -264,7 +260,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		}
 	};
 	const injectMeshText = async (from: string, mode: SubagentMessageMode, text: string) => {
-		if (!runtime || shuttingDown) return;
+		if (!runtime || shuttingDown || ownRecordFailed()) return;
 		// Audit first: the append-only log never touches the record JSON
 		// (owned by the parent process), so logging cannot regress it.
 		try {
@@ -318,8 +314,35 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			const oldest = seenMeshIds.values().next().value;
 			if (oldest !== undefined) seenMeshIds.delete(oldest);
 		}
+		if (ownRecordFailed()) {
+			// A failed session cannot receive: forward messages and completion
+			// notices to its parent chain through the same delivery path as
+			// send_to_subagent (resume context is unavailable here, so a dead
+			// ancestor stays offline).
+			const agentDir = getAgentDir();
+			const own = getCachedRecords(agentDir).find((record) => record.runId === runtime!.runId);
+			if (!own) return;
+			let forwarded: string;
+			if (envelope.type === "settled") {
+				const status = (envelope.payload as { status?: unknown }).status;
+				forwarded = `Subagent ${envelope.from} finished (${typeof status === "string" ? status : "terminal"}). Its parent ${own.name} failed; notification forwarded. Use check_subagents.`;
+			} else {
+				const text = (envelope.payload as { text?: unknown }).text;
+				if (typeof text !== "string" || !text) return;
+				forwarded = `Message for failed subagent ${own.name} (forwarded): ${text}`;
+			}
+			void deliverMessage({
+				agentDir,
+				fromRunId: envelope.from,
+				target: own,
+				rootRunId: own.rootRunId,
+				text: forwarded,
+				mode: envelope.type === "settled" || envelope.type === "interrupt" ? "steer" : envelope.type,
+				forbidSelf: true,
+			}).catch(() => {});
+			return;
+		}
 		if (envelope.type === "settled") {
-			notifyWaiters(getAgentDir());
 			scheduleDelivery(0);
 			return;
 		}
@@ -413,7 +436,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	const deliverResults = async () => {
 		// Result pings can arrive during active work: the parent decides whether to
 		// address a finish straight away or keep working and pull via check_subagents.
-		if (!runtime || shuttingDown || delivering || deliveryPaused) return;
+		if (!runtime || shuttingDown || delivering || deliveryPaused || ownRecordFailed()) return;
 		const agentDir = getAgentDir();
 		const children = getCachedRecords(agentDir).filter((record) => record.parentRunId === runtime!.runId);
 		const pending = unpinged(children);
@@ -568,29 +591,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		}
 		scheduleDelivery();
 
-		// Root sessions check without waiting; only non-root sessions wait.
-		// wait_subagents is registered inactive and toggled per session depth.
-		try {
-			const api = pi as unknown as { getActiveTools?: () => string[]; setActiveTools?: (names: string[]) => void };
-			if (typeof api.getActiveTools === "function" && typeof api.setActiveTools === "function") {
-				const shortName = (name: string) => name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : (name.includes("__") ? name.slice(name.lastIndexOf("__") + 1) : name);
-				const isRoot = runtime.depth === 0;
-				const activeTools = api.getActiveTools();
-				const hasWait = activeTools.some((name) => shortName(name) === "wait_subagents");
-				if (isRoot && hasWait) {
-					api.setActiveTools(activeTools.filter((name) => shortName(name) !== "wait_subagents"));
-				} else if (!isRoot && !hasWait) {
-					const hasCheck = activeTools.some((name) => shortName(name) === "check_subagents" || shortName(name) === "spawn_agent");
-					if (hasCheck) {
-						// Active lists may use plain or namespaced names; offer both, Pi ignores unknown.
-						api.setActiveTools([...activeTools, "wait_subagents", "default.wait_subagents"]);
-					}
-				}
-			}
-		} catch {
-			// Tool visibility is best effort; execution still enforces nothing here.
-		}
-
 		// Socket mesh: this session is addressable tree-wide by its run id.
 		// Binding never breaks startup; without it only owned children are reachable.
 		// Capture the directory synchronously: async continuations below may
@@ -686,17 +686,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	const trackChild = (record: AgentRecord) => {
 		if (shuttingDown) return;
 		refreshKeepAlive();
-		notifyWaiters(getAgentDir());
 		// Every parent-observed record transition (spawn, status flip, settle,
 		// cancel) syncs the tab spinner at once; the tree tick stays a
 		// backstop for changes no parent observes (mesh-down self-finalize).
 		widget?.pokeProgress();
 		if (isTerminalStatus(record.status)) scheduleDelivery();
 	};
-	// Self-reported completion: when our parent already settled, no live
-	// monitor will record this turn, so the session finalizes its own record
-	// at settle and wakes its parent with the result (see self-report.ts).
-	// Live parents monitor us; the root session is never a subagent run.
+	// Self-reported completion: a live parent process owns our monitor (even
+	// when its session settled with live children), so our settle reaches it
+	// normally. Only an orphan — failed/crashed parent or a dead parent
+	// process — must finalize its own record and wake the nearest healthy
+	// ancestor (see self-report.ts). The root session is never a subagent run.
 	const handleOwnSettle = async (event: SettleEventLike): Promise<void> => {
 		try {
 			if (!runtime) return;
@@ -710,7 +710,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			const own = rows.find((record) => record.runId === runId);
 			if (!own) return;
 			const parent = rows.find((record) => record.runId === own.parentRunId);
-			if (parent && !isTerminalStatus(parent.status)) return;
+			// A failed parent cannot receive; a live parent process owns our
+			// monitor and settles/wakes itself even after its session settles.
+			if (parent && parent.status !== "failed") {
+				if (!parent.pid || isProcessAlive(parent.pid)) return;
+			}
 			const summary = summarizeSettleEvent(event);
 			if (finalizeOwnRun(agentDir, runId, summary) !== "written") return;
 			// Instant waiter wake at the root (best effort; polls cover the rest).
@@ -797,83 +801,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			id = records.find((candidate) => candidate.runId === id)?.parentRunId;
 		}
 		return false;
-	};
-
-	const sendToRecord = async (
-		record: AgentRecord,
-		text: string,
-		signal?: AbortSignal,
-		mode: SubagentMessageMode = "steer",
-		ctx?: { cwd: string; scopedModels: Array<{ model: { provider: string; id: string }; thinkingLevel?: string }>; ui: any },
-	): Promise<{ resumed: boolean; queued?: boolean; channel?: SubagentSendChannel | "stopped" }> => {
-		if (!runtime) throw new Error("Subagent extension settings failed to initialize");
-		mode = normalizeMessageMode(mode);
-		signal = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
-		const agentDir = getAgentDir();
-		const sender = meshSenderFor(agentDir, runtime.runId);
-		// Interrupt outside the supervision line refuses: the message still
-		// steers, then the refusal throws. Delivery errors win over the
-		// refusal (a message that never left needs no downgrade note).
-		const refused = mode === "interrupt" && !isAncestorScope(getCachedRecords(agentDir), runtime.runId, record);
-		const effectiveMode = refused ? "steer" : mode;
-		const refuse = (): never => {
-			throw new Error(`Cannot interrupt ${record.name}. Interrupt runs down the supervision line only. Sent as steering instead.`);
-		};
-		let current = latestRecord(record);
-		// Any tree node except this session is addressable: owned children
-		// use the direct RPC channel, everything else the socket mesh.
-		if (!isTerminalStatus(current.status)) {
-			const channel = await sendSubagentMessage(current, text, signal, effectiveMode, sender);
-			if (channel) {
-				if (refused) refuse();
-				return { resumed: false, channel };
-			}
-			current = latestRecord(record);
-			if (!isTerminalStatus(current.status)) {
-				if (current.status === "queued" || current.status === "starting") {
-					await queuePendingMessage(agentDir, current.runId, { from: runtime.runId, mode: effectiveMode, text });
-					if (refused) refuse();
-					return { resumed: false, queued: true };
-				}
-				throw new Error(`${current.name} is no longer reachable`);
-			}
-		}
-		// Terminal run: restart from its transcript in a fresh process. The
-			// previous process was already reaped on settle; resumeSubagent
-			// awaits any straggler before the new writer opens the session.
-		// Resume preserves the record's parent: the result owner keeps its
-		// claim and the resuming session only lends its concurrency slot.
-		// A settled parent means no live claimant: continuing would waste a turn
-		// on a result nobody can collect, so refuse and re-delegate instead.
-		const resumerParent = getCachedRecords(agentDir).find((candidate) => candidate.runId === current.parentRunId);
-		if (resumerParent && isTerminalStatus(resumerParent.status)) {
-			throw new Error(`Cannot resume ${current.name}. Its parent ${resumerParent.name} already ${resumerParent.status}. Spawn a fresh subagent.`);
-		}
-		if (!ctx?.scopedModels || !ctx?.cwd) throw new Error(`${current.name} finished (${current.status}); retry with session context to resume it`);
-		// A resumed run starts fresh: nothing runs to stop, so interrupt rides as steer.
-		await resumeSubagent(
-			current,
-			text,
-			{
-				agentDir,
-				parentRunId: current.parentRunId,
-				rootRunId: current.rootRunId,
-				currentDepth: runtime.depth,
-				settings: runtime.settings,
-				parentTools: pi.getActiveTools(),
-				scopedModels: ctx.scopedModels.map(({ model, thinkingLevel }) => ({ provider: model.provider, id: model.id, thinkingLevel })),
-				parentCwd: ctx.cwd,
-				projectTrusted: runtime.projectTrusted,
-				signal,
-				sessionSignal: sessionAbort.signal,
-				onRecord: trackChild,
-				onUiRequest: makeUiHandler(ctx.ui),
-				onSettled: trackChild,
-			},
-			effectiveMode === "interrupt" ? "steer" : effectiveMode,
-		);
-		if (refused) refuse();
-		return { resumed: true };
 	};
 
 	/** Restart children a /reload interrupted. Only claims runs still carrying
@@ -1036,17 +963,28 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// Spared runs keep their processes: their monitors die with this process
 		// anyway, but the detached session must survive to self-report.
 		await terminateOwnedSubagents(records.filter((record) => !spareLiveTree || isTerminalStatus(record.status)).map((record) => record.runId));
+		// An unowned process (resumed by a dying sibling) has no monitor to clear
+		// its pid on exit; clear it here if this process still owns the record.
+		try {
+			const ownId = process.env.PI_SUBAGENT_RUN_ID;
+			if (ownId && ownId === runtime.runId) {
+				const latest = readRecords(agentDir).find((record) => record.runId === runtime!.runId);
+				if (latest && latest.pid === process.pid) clearRecordPid(agentDir, latest);
+			}
+		} catch {
+			// Best effort: a stale pid is reconciled by liveness checks.
+		}
 	});
 
 	registerTool({
 		name: "spawn_agent",
 		label: "Spawn Agent",
 		description:
-			"Start a background subagent. It can spawn its own subagents. It returns immediately. When it finishes, you get a notice. Use wait_subagents (non-root) to wait, check_subagents to read the result.",
+			"Start a background subagent. It can spawn its own subagents. It returns immediately. When it finishes, you get a notice. Use check_subagents to read the result.",
 		promptSnippet: "Delegate work to a background subagent",
 		promptGuidelines: [
 			"spawn_agent returns immediately. Keep working while the child runs.",
-			"Use wait_subagents to wait (non-root only), then check_subagents to read results. cancel_subagent stops a runaway.",
+			"Use check_subagents to read results. cancel_subagent stops a runaway.",
 		],
 		parameters: SpawnAgentSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -1088,7 +1026,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Spawned subagent "${record.name}" (run ${shortId(record.runId)}, depth ${record.depth}/${record.maxDepth}, model ${record.model}). It is ${record.status === "queued" ? "queued" : "running in the background"}. Continue your other work. ${runtime.depth === 0 ? "Use check_subagents to read its result." : "Use wait_subagents to wait, check_subagents to read its result."}`,
+						text: `Spawned subagent "${record.name}" (run ${shortId(record.runId)}, depth ${record.depth}/${record.maxDepth}, model ${record.model}). It is ${record.status === "queued" ? "queued" : "running in the background"}. Continue your other work. Use check_subagents to read its result.`,
 					},
 				],
 				details: { record },
@@ -1140,36 +1078,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		}
 		return selected;
 	};
-	const formatShortStatus = (record: AgentRecord): string => {
-		if (!runtime) return `${record.name} — ${record.status}`;
-		const agentDir = getAgentDir();
-		const activity = isTerminalStatus(record.status)
-			? record.status
-			: `running ${record.currentTool ? `\`${record.currentTool}\`` : (record.activity || record.status)}`;
-		const readOnly = record.parentRunId !== runtime!.runId
-			? (descendantsOf(getCachedRecords(agentDir), runtime!.runId).some((r) => r.runId === record.runId) ? " · read-only descendant" : " · read-only")
-			: "";
-		const via = record.parentRunId !== runtime!.runId ? ` · via ${senderName(record.parentRunId)}` : "";
-		const offline = readMeshOffline(agentDir, record.runId) ? " · mesh offline" : "";
-		return `${record.name} — ${activity} (run ${shortId(record.runId)}${readOnly}${via}${offline})`;
-	};
-
 	registerTool({
 		name: "check_subagents",
 		label: "Check Subagents",
 		description:
-			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. Use wait_subagents (non-root only) to block until subagents finish, then check_subagents to read bodies. The footer lists uncollected results. They hide after 10 minutes.",
+			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. The footer lists uncollected results. They hide after 10 minutes.",
 		promptSnippet: "Check subagent results",
 		promptGuidelines: [
-			"check_subagents never waits. Use wait_subagents to block, then check_subagents to read bodies.",
+			"check_subagents never waits. Finish your turn to receive a completion notice when a child finishes.",
 		],
 		parameters: CheckSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!runtime) throw new Error("Subagent extension settings failed to initialize");
-			const legacy = params as unknown as { wait?: unknown; mode?: unknown; timeoutMs?: unknown };
-			if (legacy.wait === true || legacy.mode !== undefined || legacy.timeoutMs !== undefined) {
-				throw new Error("check_subagents no longer waits; use wait_subagents to block, then check_subagents to read results.");
-			}
 			await ensureMeshBound(ctx?.ui);
 			const agentDir = getAgentDir();
 			const targetIds = resolveTargetIds(params.targets);
@@ -1229,53 +1149,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	});
 
 	registerTool({
-		name: "wait_subagents",
-		label: "Wait Subagents",
-		description:
-			"Wait until subagents finish without claiming results. Omit targets to wait for all descendants. Mode all waits for every target; mode any returns at the first newly finished (unclaimed) target. Returns short status lines only, never bodies. Call check_subagents afterwards to read full results.",
-		promptSnippet: "Wait for subagents",
-		promptGuidelines: [
-			"wait_subagents never returns bodies and never claims results. Call check_subagents afterwards to read.",
-		],
-		parameters: WaitSchema,
-		defaultActive: false,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			if (!runtime) throw new Error("Subagent extension settings failed to initialize");
-			await ensureMeshBound(ctx?.ui);
-			const agentDir = getAgentDir();
-			const targetIds = resolveTargetIds(params.targets);
-			const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 30000, 0), 300000);
-			const claimedKeys = new Set<string>();
-			for (const key of deliveredResults) claimedKeys.add(key);
-			for (const key of seenDescendantResults) claimedKeys.add(key);
-			for (const record of getCachedRecords(agentDir)) {
-				if (record.resultsDelivered) claimedKeys.add(resultKey(record));
-			}
-			await waitUntilSubagentsIdle(agentDir, runtime.runId, {
-				timeoutMs,
-				signal,
-				targets: targetIds ? [...targetIds] : undefined,
-				mode: params.mode === "any" ? "any" : "all",
-				excludeKeys: claimedKeys,
-			});
-			const rows = snapshotWithTargets(targetIds);
-			if (rows.length === 0) {
-				return { content: [{ type: "text", text: "No subagents have been spawned by this session." }], details: { records: [] } };
-			}
-			const running = rows.filter((record) => !isTerminalStatus(record.status));
-			const summary =
-				running.length > 0
-					? `${rows.length - running.length}/${rows.length} finished, ${running.length} still running.`
-					: `All ${rows.length} subagent${rows.length === 1 ? "" : "s"} finished.`;
-			const lines = rows.map((record) => `- ${formatShortStatus(record)}`);
-			return {
-				content: [{ type: "text", text: `${summary}\n\n${lines.join("\n")}\n\nUse check_subagents to read results.` }],
-				details: { records: rows },
-			};
-		},
-	});
-
-	registerTool({
 		name: "send_to_subagent",
 		label: "Send to Subagent",
 		description: "Send a message to any subagent except your own session. Address it by path, name, run id, or session id. Steer applies after the target's current tool call. followUp waits for the target to settle. interrupt stops a descendant's tool call and applies on arrival. Interrupt runs down the supervision line only. Other interrupts arrive as steering. A finished session resumes from its transcript. A queued session gets the message at start.",
@@ -1284,53 +1157,119 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			await ensureMeshBound(ctx?.ui);
 			const mode = normalizeMessageMode(params.mode);
-			const resolved = resolveAgentPath(getCachedRecords(getAgentDir()), { anchorRunId: runtime!.runId, rootRunId: runtime!.rootRunId, target: params.target });
-			if (!resolved.record) {
-				// The root session itself: direct mesh delivery, no claim,
-				// no resume. Reachable as `..` from a direct child, `/`
-				// from anywhere below. Self-targeting still throws above.
-				const agentDir = getAgentDir();
-				try {
-					await deliverMeshMessage({
-						socketDir: meshSocketDir(agentDir),
-					toRunId: resolved.runId,
-					fromRunId: runtime!.runId,
-					// Nobody stands above the root: its interrupts always steer.
-					type: mode === "interrupt" ? "steer" : mode,
-					text: params.message,
-					signal: signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal,
-					});
-				} catch (error) {
-					throw new Error(`The root session is offline: ${error instanceof Error ? error.message : String(error)}`);
+			const agentDir = getAgentDir();
+			const records = getCachedRecords(agentDir);
+			const resolved = resolveAgentPath(records, { anchorRunId: runtime!.runId, rootRunId: runtime!.rootRunId, target: params.target });
+			let record = resolved.record;
+			let rootRunId = resolved.runId;
+			let message = params.message;
+			let failed: AgentRecord[] = [];
+			if (record?.status === "failed") {
+				const target = forwardTargetForFailed(records, record);
+				failed = target.failed;
+				const failedLabel = failed.map((item) => item.name).join(" -> ");
+				message = `Message for failed subagent ${failedLabel} (forwarded): ${params.message}`;
+				if (target.runId === runtime!.runId) {
+					return {
+						content: [{ type: "text", text: `${record.name} failed and cannot receive messages.` }],
+						details: { record },
+					};
 				}
-				if (mode === "interrupt") throw new Error(`Cannot interrupt the root session. Interrupt runs down the supervision line only. Sent as steering instead.`);
+				rootRunId = target.runId;
+				record = target.record;
+			}
+			const refused = mode === "interrupt" && (!record || !isAncestorScope(records, runtime!.runId, record));
+			const effectiveMode = refused ? "steer" : mode;
+			const refuse = (): never => {
+				if (record) throw new Error(`Cannot interrupt ${record.name}. Interrupt runs down the supervision line only. Sent as steering instead.`);
+				throw new Error(`Cannot interrupt the root session. Interrupt runs down the supervision line only. Sent as steering instead.`);
+			};
+			const effectiveSignal = signal ? AbortSignal.any([signal, sessionAbort.signal]) : sessionAbort.signal;
+			const resume = record && ctx?.scopedModels && ctx?.cwd
+				? {
+					buildContext: (target: AgentRecord) => ({
+						agentDir,
+						parentRunId: target.parentRunId,
+						rootRunId: target.rootRunId,
+						currentDepth: runtime!.depth,
+						settings: runtime!.settings,
+						parentTools: typeof (pi as { getActiveTools?: unknown }).getActiveTools === "function"
+							? (pi as unknown as { getActiveTools: () => string[] }).getActiveTools()
+							: [],
+						scopedModels: ctx.scopedModels.map(({ model, thinkingLevel }) => ({ provider: model.provider, id: model.id, thinkingLevel })),
+						parentCwd: ctx.cwd,
+						projectTrusted: runtime!.projectTrusted,
+						signal: effectiveSignal,
+						sessionSignal: sessionAbort.signal,
+						onRecord: trackChild,
+						onUiRequest: makeUiHandler(ctx.ui),
+						onSettled: trackChild,
+					}),
+				}
+				: undefined;
+			const outcome = await deliverMessage({
+				agentDir,
+				fromRunId: runtime!.runId,
+				target: record,
+				rootRunId: record ? undefined : rootRunId,
+				text: message,
+				mode: effectiveMode,
+				signal: effectiveSignal,
+				queueIfNotStarted: true,
+				forbidSelf: true,
+				resume,
+			});
+			if (outcome.kind === "self") {
+				if (failed.length > 0) {
+					return {
+						content: [{ type: "text", text: `${failed[0]!.name} failed and cannot receive messages.` }],
+						details: { record: failed[0]! },
+					};
+				}
+				throw new Error("Cannot target this session itself.");
+			}
+			if (outcome.kind === "root") {
+				if (refused) refuse();
 				try {
-					await appendAgentMessage(agentDir, resolved.runId, { from: senderName(runtime!.runId), mode, text: params.message });
+					await appendAgentMessage(agentDir, rootRunId, { from: senderName(runtime!.runId), mode: effectiveMode, text: outcome.text });
 				} catch {
 					// Audit is best effort; delivery already succeeded.
 				}
-				return {
-					content: [{ type: "text", text: mode === "followUp"
-						? `Sent follow-up message to the root session: received, delivers when it settles.`
-						: `Sent steering message to the root session: received, delivers after its current tool call.` }],
-					details: {},
-				};
+				const baseReceipt = effectiveMode === "followUp"
+					? `Sent follow-up message to the root session: received, delivers when it settles.`
+					: `Sent steering message to the root session: received, delivers after its current tool call.`;
+				const receipt = failed.length > 0
+					? `Forwarded message from failed subagent ${failed.map((item) => item.name).join(" -> ")} to the root session. ${baseReceipt}`
+					: baseReceipt;
+				return { content: [{ type: "text", text: receipt }], details: failed.length > 0 ? { record: failed[0] } : {} };
 			}
-			const record = resolved.record;
-			const { resumed, queued, channel } = await sendToRecord(record, params.message, signal, mode, ctx);
-			const liveDelivery = mode === "followUp"
-				? `Sent follow-up message to ${record.name} over its live channel. It waits for the agent to settle.`
-				: `Sent steering message to ${record.name} over its live channel. It applies after the current tool call.`;
-			const meshDelivery = mode === "followUp"
-				? `Sent follow-up message to ${record.name}: received, delivers when it settles.`
-				: `Sent steering message to ${record.name}: received, delivers after its current tool call.`;
-			const receipt = resumed ? `Resumed ${record.name} from its transcript with a new execution.`
-				: channel === "stopped" ? `Interrupted ${record.name}, but it stopped before the message landed.`
-				: mode === "interrupt" && channel === "live" ? `Interrupted ${record.name}. The message applies at once.`
-				: mode === "interrupt" && channel === "mesh" ? `Interrupt sent to ${record.name}. It applies on arrival.`
-				: queued || channel === "starting" ? `Queued message for ${record.name}. It is not running yet. It delivers when its session starts.`
+			if (outcome.kind === "resume-failed") throw outcome.error;
+			if (outcome.kind === "failed") throw new Error(`${outcome.record.name} failed and cannot receive messages.`);
+			if (outcome.kind === "unreachable" || outcome.kind === "gate-full") throw new Error(`${outcome.record.name} is no longer reachable`);
+			if (outcome.kind === "offline") {
+				if (!outcome.record) throw new Error(`The root session is offline: ${outcome.error?.message ?? "offline"}`);
+				if (!resume) throw new Error(`${outcome.record.name} finished (${outcome.record.status}); retry with session context to resume it`);
+				throw outcome.error ?? new Error(`${outcome.record.name} is no longer reachable`);
+			}
+			if (refused) refuse();
+			const deliveredRecord = outcome.record;
+			const channel = outcome.kind === "delivered" ? outcome.channel : undefined;
+			const forwardedNote = failed.length > 0
+				? `Forwarded from failed subagent ${failed.map((item) => item.name).join(" -> ")} to ${deliveredRecord.name}. `
+				: "";
+			const liveDelivery = effectiveMode === "followUp"
+				? `Sent follow-up message to ${deliveredRecord.name} over its live channel. It waits for the agent to settle.`
+				: `Sent steering message to ${deliveredRecord.name} over its live channel. It applies after the current tool call.`;
+			const meshDelivery = effectiveMode === "followUp"
+				? `Sent follow-up message to ${deliveredRecord.name}: received, delivers when it settles.`
+				: `Sent steering message to ${deliveredRecord.name}: received, delivers after its current tool call.`;
+			const receipt = forwardedNote + (outcome.kind === "resumed" ? `Resumed ${deliveredRecord.name} from its transcript with a new execution.`
+				: channel === "stopped" ? `Interrupted ${deliveredRecord.name}, but it stopped before the message landed.`
+				: effectiveMode === "interrupt" && channel === "live" ? `Interrupted ${deliveredRecord.name}. The message applies at once.`
+				: effectiveMode === "interrupt" && channel === "mesh" ? `Interrupt sent to ${deliveredRecord.name}. It applies on arrival.`
+				: outcome.kind === "queued" || channel === "starting" ? `Queued message for ${deliveredRecord.name}. It is not running yet. It delivers when its session starts.`
 				: channel === "live" ? liveDelivery
-				: meshDelivery;
+				: meshDelivery);
 			return {
 				content: [{ type: "text", text: receipt }],
 				details: { record },

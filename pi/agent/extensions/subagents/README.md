@@ -12,11 +12,11 @@ Based on [`williamcr01/pi-subagents`](https://github.com/williamcr01/pi-subagent
 - **Recursive delegation** — children can create grandchildren within the configured depth budget.
 - **Parallel work** — concurrency is configurable, including unlimited mode with `maxConcurrency: -1`.
 - **Status footer** — a passive footer lists outstanding subagents with model and live activity; a line disappears once its result is read.
-- **Targeted checks and quorum waits** — `check_subagents` checks all descendants or a path-addressed subset anywhere in the tree; `wait_subagents` (non-root only) blocks until any or all finish with short status lines.
+- **Targeted checks** — `check_subagents` checks all descendants or a path-addressed subset anywhere in the tree and collects new direct-child results.
 - **Tree-wide messaging** — every session (root or subagent) owns a socket, so any node messages any other node except itself: steer, follow up, interrupt, resume finished ones from transcript, or park on queued ones until they start.
 - **Steering and follow-ups** — send a steer to redirect after the tool call, a follow-up to queue until settle, or an interrupt to stop the tool call at once; messaging a finished or cancelled run restarts it from its transcript in a fresh process without changing its owner.
 - **Automatic delivery** — finishing sends an invisible steering ping (name + status); full results are pulled via `check_subagents`.
-- **Surviving grandchildren** — a settled parent never cancels its subtree: grandchildren keep running, finalize their own record at settle, and wake their parent with the result, climbing until a live session owns the turn.
+- **Surviving grandchildren** — a settled parent with live children stays alive: it can still receive messages and child-completion notifications, and a settled process is reaped only after its subtree drains. A failed parent forwards messages and wakes to its own parent.
 - **Cancellation** — abort a child's current turn by run ID, session ID, or name; its process is stopped and a later message resumes it from its transcript.
 - **Reload recovery** — `/reload` interrupts live children and the fresh runtime restarts them from their transcripts; finished results are untouched and an explicit cancellation is never resurrected.
 - **No added dependencies** — uses Pi's extension and TUI APIs plus Node.js built-ins.
@@ -50,11 +50,10 @@ spawn_agent({
 })
 ```
 
-Use `wait_subagents` (non-root only) to wait, `check_subagents` to read bodies:
+Use `check_subagents` to read bodies (it never blocks; finish your turn to receive a completion notice when a child finishes):
 
 ```text
-wait_subagents({ timeoutMs: 120000 })
-wait_subagents({ targets: ["auth-reviewer", "test-runner"], mode: "any" })
+check_subagents()
 check_subagents({ targets: ["auth-reviewer"] })
 ```
 
@@ -104,18 +103,7 @@ check_subagents()
 check_subagents({ targets: ["/team/worker", "../sibling"] })
 ```
 
-Each target is a tree path, exact name, run id, unique run-id prefix, or session id; unknown or ambiguous targets are rejected. Uncollected terminal rows hide once terminal over `hideUncollectedAfterMinutes` (default 10, display only: records and audits stay, and explicit `targets` bypass the hiding). Legacy `wait/mode/timeoutMs` are rejected — use `wait_subagents`.
-
-### `wait_subagents`
-
-Block until subagents finish without claiming results. Non-root sessions only (root hides it and checks without waiting). Returns short status lines only, never bodies — call `check_subagents` afterwards:
-
-```text
-wait_subagents({ timeoutMs: 120000 })
-wait_subagents({ targets: ["/team/worker", "../sibling"], mode: "any" })
-```
-
-`mode: "all"` (default) waits for every target, `mode: "any"` returns at the first newly finished (unclaimed) target. `timeoutMs` defaults to 30 seconds, capped at 300 seconds, maximum only; omitted `targets` watches every descendant.
+Each target is a tree path, exact name, run id, unique run-id prefix, or session id; unknown or ambiguous targets are rejected. Uncollected terminal rows hide once terminal over `hideUncollectedAfterMinutes` (default 10, display only: records and audits stay, and explicit `targets` bypass the hiding).
 
 ### `send_to_subagent`
 
@@ -126,7 +114,7 @@ send_to_subagent({ target: "/team/worker", message: "Focus on the token refresh 
 send_to_subagent({ target: "../sibling", message: "When done, also audit the logout flow.", mode: "followUp" })
 ```
 
-Works on running, finished, cancelled, AND queued runs. Messaging a finished or cancelled run resumes it from its transcript in a fresh process as a new execution — the record keeps its parent (no ownership theft) and the resuming session only lends its concurrency slot. Never resume a subagent session with pi's own `pi -r` picker instead: the manual resume forks a divergent transcript the tree knows nothing about (records, result claiming, and cost attribution all still point at the original), so interact through these tools and use `-r` on subagent files for read-only archaeology at most. Resume is refused when the record's parent already settled (nobody could collect the result — spawn fresh instead). Names are required and unique among siblings so paths never go ambiguous; reload adoption suffixes past clashes automatically. Messaging a queued or starting run parks the message until its session starts. Every cross message is appended to the target's audit log (`<run>.messages.json` beside its record).
+Works on running, finished, cancelled, failed, AND queued runs. A finished or cancelled run whose process is still alive (a settled parent with live children) takes the message as a new turn in place; if that process is gone, the run resumes from its transcript in a fresh process as a new execution — the record keeps its parent (no ownership theft) and the resuming session only lends its concurrency slot. Process liveness is an optimisation only: settled parents with live children receive messages and child-completion notifications whether or not their process was reaped. A failed target cannot receive: its message is forwarded to its nearest healthy ancestor (or the root). Never resume a subagent session with pi's own `pi -r` picker instead: the manual resume forks a divergent transcript the tree knows nothing about (records, result claiming, and cost attribution all still point at the original), so interact through these tools and use `-r` on subagent files for read-only archaeology at most. Names are required and unique among siblings so paths never go ambiguous; reload adoption suffixes past clashes automatically. Messaging a queued or starting run parks the message until its session starts. Every cross message is appended to the target's audit log (`<run>.messages.json` beside its record).
 
 Receipts name the transport honestly. Owned children go over the live channel (`... over its live channel. It applies after the current tool call.`); everything else goes by socket mesh (`... received, delivers after its current tool call` — receipt means the target's socket acknowledged it, not that it has read it). A busy session cannot take an injection, so mesh arrivals park and flush in order without triggering; the host applies each message at its boundary. Interrupts never park. The target queues the steer and aborts its own turn with its per-turn handle. A stopped tool call drains the message at the boundary. A starting target has no turn yet. Its interrupt waits as a steer until the session starts. The sender retries after any transport failure, so the same message can arrive twice; the receiver deduplicates by envelope id (second copy still acknowledged, never audited or injected). A session whose socket never binds records a `<run>.mesh-offline` marker (error plus consecutive failures) that its parent's `check_subagents` rows surface as `· mesh offline`; binds retry with count-based backoff across tool executes, and the marker clears on success.
 
@@ -138,13 +126,13 @@ Abort any run's current turn by tree path, exact name, run ID, or session ID:
 cancel_subagent({ target: "auth-reviewer" })
 ```
 
-Cancellation stops the child process (and its live subtree), so `send_to_subagent` resumes a cancelled child from its transcript exactly like a finished one. Tearing down a finished session (process reaped after settle) spares its live subtree; only reload, quit, or a live session teardown cancels. Natural settling never cancels: grandchildren keep running after their parent settles, finalize their own record at settle (no live monitor can do it for them), and wake their parent with the result — the parent resumes, collects as the direct owner, and re-settles, climbing until a live session owns the turn. Ownership and claiming never move. Session shutdown still terminates everything still running.
+Cancellation stops the child process (and its live subtree), so `send_to_subagent` resumes a cancelled child from its transcript exactly like a finished one. Natural settling never cancels the subtree: a settled parent with live children lingers with its process alive (so it accepts messages and child-completion notices in place), and its process is reaped only once the subtree drains. Killing that lingering process is only an optimisation: an orphan self-finalizes its record at settle and wakes its parent, which resumes from transcript if needed, climbing until a live session owns the turn. Ownership and claiming never move. Tearing down a finished session spares its live subtree; reload, quit, or a live session teardown still stops or restarts what is running.
 
 A `/reload` tears down the extension runtime, which stops live children — but it leaves a resume marker on each one it interrupts, and the fresh runtime restarts them from their transcripts (never-started runs restart with their original task; orphans whose direct parent already settled are adopted, tagged `adopted from <parent>`, and renamed past sibling clashes). Finished children are never marked, so their results stay exactly as they were. Quits and session switches keep the plain cancel-and-stop behavior. An explicit `cancel_subagent` clears the marker, so a child stopped on purpose is never resurrected by a later start.
 
 ## Result delivery
 
-Settling sends a socket notice to the result owner plus an invisible steering ping (`name + status + run`, `display:false`, `deliverAs:steer`) that wakes the owner even mid-work; the owner decides whether to address it now or keep working. When the owner already settled, the session finalizes its own record instead (no live monitor can do it) and resurrects the parent with the result notification; waiters at the root wake instantly on the notice with the registry poll as fallback. Full bodies stay in the registry until `check_subagents` pulls them (once per execution). Tool results carry only subtree cost deltas, never bodies.
+Settling sends a socket notice to the result owner plus an invisible steering ping (`name + status + run`, `display:false`, `deliverAs:steer`) that wakes the owner even mid-work; the owner decides whether to address it now or keep working. A settled parent with live children is still alive: its monitor records child completions and wakes it in place. Only an orphan (failed parent or a parent process that is gone) finalizes its own record at settle and wakes the nearest healthy ancestor, resuming from transcript when that ancestor's process is gone. Full bodies stay in the registry until `check_subagents` pulls them (once per execution). Tool results carry only subtree cost deltas, never bodies.
 
 If a child completes several follow-ups before the parent pulls, only the latest execution is delivered. Earlier output remains available in the child's session file.
 
@@ -193,7 +181,7 @@ A child disappears the moment its result is read by its direct parent via `check
 
 ## Registry maintenance
 
-Run records accumulate in `~/.pi/agent/subagents/runs/`. On every session start the extension prunes terminal runs: delivered ones older than `pruneDeliveredAfterDays` (default 14, always keeping the newest `pruneDeliveredKeep`, default 50), and undelivered ones older than `pruneUndeliveredAfterDays` (default 30, `0` disables) or beyond the newest `pruneUndeliveredKeep` (default 500, `0` disables; the cap never takes runs younger than 7 days). The newest-K keeps apply per root tree, so one busy session never evicts another session's newest runs from the shared registry. Startup also sweeps stale socket files (claimed by no live run and nothing listening), so senders stop paying wait timeouts on dead names. Running children, queued work, and young undelivered results are never pruned. Marker sidecars of pruned runs — and orphan markers whose record is already gone — go with them. Hot paths (footer ticks, tool results, waits) share one mtime-guarded scan per registry state instead of re-reading every file, so steady-state overhead is a single directory stat.
+Run records accumulate in `~/.pi/agent/subagents/runs/`. On every session start the extension prunes terminal runs: delivered ones older than `pruneDeliveredAfterDays` (default 14, always keeping the newest `pruneDeliveredKeep`, default 50), and undelivered ones older than `pruneUndeliveredAfterDays` (default 30, `0` disables) or beyond the newest `pruneUndeliveredKeep` (default 500, `0` disables; the cap never takes runs younger than 7 days). The newest-K keeps apply per root tree, so one busy session never evicts another session's newest runs from the shared registry. Startup also sweeps stale socket files (claimed by no live run and nothing listening), so senders stop paying wait timeouts on dead names. Running children, queued work, and young undelivered results are never pruned. Marker sidecars of pruned runs — and orphan markers whose record is already gone — go with them. Hot paths (footer ticks, tool results) share one mtime-guarded scan per registry state instead of re-reading every file, so steady-state overhead is a single directory stat.
 
 ## Development
 
@@ -206,13 +194,13 @@ npm test
 
 Source files live in `extensions/subagents`, organized by responsibility:
 
-- `index.ts` — Pi registration, lifecycle hooks, tools, delivery, and UI wiring
+- `index.ts` — Pi registration, lifecycle hooks, tools, and UI wiring
+- `delivery.ts` — one target-delivery path: failed-node forwarding, live channel, queued parking, transcript resume
 - `config.ts` — settings validation and precedence
 - `registry.ts` — atomic run records, tree-path resolution, pending-message and audit sidecars
 - `mesh.ts` — one Unix socket per live session: tree-wide steer/followUp delivery, settle notices, presence waits
-- `wait.ts` — event-driven wait over resolved runs (`wait_subagents`)
 - `spawn-agent.ts` — RPC process control, concurrency, cancellation, depth enforcement, mesh sending
-- `self-report.ts` — orphan completion: finalize own record at settle, wake the settled parent
+- `self-report.ts` — orphan completion: finalize own record at settle, wake through `delivery.ts`
 - `mesh.test.cjs` / `paths.test.cjs` / `self-report.test.cjs` — socket, path-resolution, and self-report suites
 - `events.ts` — child JSON event parsing and status updates
 - `widget.ts` — passive footer listing unread/unfinished descendants

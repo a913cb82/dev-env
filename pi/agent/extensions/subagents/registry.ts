@@ -887,6 +887,28 @@ export function childrenOf(records: readonly AgentRecord[], parentRunId: string)
 	return result;
 }
 
+/** Where work addressed to a failed node goes: climb past failed ancestors to
+ * the nearest healthy record, or to the root session when none is left. */
+export interface ForwardTarget {
+	runId: string;
+	record?: AgentRecord;
+	/** Failed nodes the message passed through, starting at the target. */
+	failed: AgentRecord[];
+}
+
+export function forwardTargetForFailed(records: readonly AgentRecord[], record: AgentRecord): ForwardTarget {
+	const byId = new Map(records.map((item) => [item.runId, item]));
+	const failed: AgentRecord[] = [];
+	let current: AgentRecord | undefined = record;
+	while (current && current.status === "failed") {
+		failed.push(current);
+		if (current.parentRunId === current.rootRunId) return { runId: current.rootRunId, failed };
+		current = byId.get(current.parentRunId);
+	}
+	if (current) return { runId: current.runId, record: current, failed };
+	return { runId: record.rootRunId, failed };
+}
+
 /** Whether a sibling already carries this exact name. Terminal records count:
  * they still resolve by path, so a duplicate would turn every same-name
  * target ambiguous. Parent/child duplicates are fine (different paths). */

@@ -163,17 +163,21 @@ function fireSettled(context: SpawnContext, record: AgentRecord): void {
  * the current tool call, `followUp` waits for settle, `interrupt` stops the
  * tool call first. A mesh interrupt travels as its own envelope: the
  * receiver aborts its own turn. Scope (ancestor senders only) is checked
- * by the caller. Terminal children always return false so the caller
- * resumes them via a fresh process from the saved transcript; unreachable
- * non-terminal children also return false after a bounded socket wait so
- * the caller can park (queued/starting) or fail (running) explicitly. */
+ * by the caller. A completed/cancelled child with a live process (a settled
+ * parent lingering with children) accepts messages as a new turn; only a
+ * failed child returns false (the caller forwards to its parent), and an
+ * unreachable child with no process returns false so the caller resumes it
+ * from transcript (or parks it when queued/starting). */
 /** Which transport carried a subagent message: the owned live RPC channel,
  * the starting-process queue, or the socket mesh. `false` means undelivered. */
 export type SubagentSendChannel = "live" | "starting" | "mesh";
 export async function sendSubagentMessage(record: AgentRecord, message: string, signal?: AbortSignal, mode: SubagentMessageMode = "steer", sender?: MeshSender): Promise<SubagentSendChannel | "stopped" | false> {
 	if (signal?.aborted) throw new Error("Subagent message was aborted");
 	mode = normalizeMessageMode(mode);
-	if (isTerminalStatus(record.status)) return false;
+	// Failed runs cannot receive (callers forward to their parent); completed and
+	// cancelled runs can be woken in place while their process is alive, or
+	// resumed from transcript when it is gone.
+	if (record.status === "failed") return false;
 	// Interrupt stops the tool call first, then delivers. Send first so the
 	// message waits in the queue, then abort: the abort drops the tool call
 	// and the queue drains into the new turn. Abort first would settle an
@@ -306,29 +310,21 @@ function validateToolName(name: string): void {
 	if (/\p{Cc}/u.test(name)) throw new Error(`Subagent tool name must not contain control characters: ${JSON.stringify(name)}`);
 }
 
-/** Resolve the child's exact tool allowlist without granting anything its parent lacks,
- * except wait_subagents: non-root sessions wait via wait_subagents while the root
- * only checks, so every child with tools is granted wait even when the creating
- * session hides it. A child with no tools at all (--no-tools) stays tool-less. */
-const WAIT_TOOL = "wait_subagents";
+/** Resolve the child's exact tool allowlist: it can only inherit or narrow the
+ * creating session's active tools, never add one. A child with no tools at all
+ * (--no-tools) stays tool-less. */
 export function resolveChildTools(requested: readonly string[] | undefined, parentTools: readonly string[]): string[] {
 	const effective = requested === undefined ? parentTools : requested;
 	for (const name of effective) validateToolName(name);
-	if (requested === undefined) {
-		const inherited = [...new Set(parentTools)];
-		if (inherited.length > 0 && !inherited.includes(WAIT_TOOL)) inherited.push(WAIT_TOOL);
-		return inherited;
-	}
+	if (requested === undefined) return [...new Set(parentTools)];
 	const available = new Set(parentTools);
-	const unavailable = [...new Set(requested.filter((name) => !available.has(name) && name !== WAIT_TOOL))];
+	const unavailable = [...new Set(requested.filter((name) => !available.has(name)))];
 	if (unavailable.length > 0) {
 		throw new Error(
 			`Subagent tools must be a subset of the creating session's active tools; unavailable: ${unavailable.join(", ")}`,
 		);
 	}
-	const granted = [...new Set(requested)];
-	if (granted.length > 0 && !granted.includes(WAIT_TOOL)) granted.push(WAIT_TOOL);
-	return granted;
+	return [...new Set(requested)];
 }
 
 function canonicalModel(model: ScopedModelCapability): string {
@@ -1137,14 +1133,12 @@ async function runSubagentProcess(
 				signal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
 				const result = messageQueue.then(async () => {
 					if (signal?.aborted) throw new Error("Subagent message was aborted");
-					if (closing || isTerminalStatus(record.status)) {
+					if (closing) {
 						throw new Error("Subagent is no longer running");
 					}
 					// prompt + streamingBehavior IS pi-native steering/follow-up while
-					// the child streams (session queues via steer()/followUp()).
-					// Terminal children never reach here: sendSubagentMessage returns
-					// false for them so the caller resumes via a fresh process from
-					// the saved transcript instead.
+					// the child streams (session queues via steer()/followUp()). A
+					// settled-but-lingering session takes the prompt as a new turn.
 					await send({ type: "prompt", message, streamingBehavior: mode }, { signal });
 				});
 				messageQueue = result.catch(() => {});
@@ -1213,8 +1207,18 @@ async function runSubagentProcess(
 			enforceTurnLimit();
 			}
 			if (event.type === "agent_settled") {
-				if (record.status === "cancelled" || diskCancelled()) {
-					const onDisk = readRecords(context.agentDir).find((r) => r.runId === record.runId);
+				const onDisk = readRecords(context.agentDir).find((r) => r.runId === record.runId);
+				if (onDisk && isTerminalStatus(onDisk.status)) {
+					// The session finalized its own record at before_settle (the
+					// canonical completion path). Sync the monitor snapshot and do
+					// not write a competing owner record.
+					if (flushTimer) {
+						clearTimeout(flushTimer);
+						flushTimer = undefined;
+					}
+					Object.assign(record, onDisk);
+					context.onRecord?.(record);
+				} else if (record.status === "cancelled" || diskCancelled()) {
 					if (onDisk) Object.assign(record, onDisk);
 				} else if (
 					(context.settings.maxTurns ?? 0) > 0 &&
@@ -1239,11 +1243,14 @@ async function runSubagentProcess(
 				}
 				// Reap on drain, not on settle: a settled run with live descendants
 				// lingers with pipes open, because an orphaned pi child exits(1)
-			// on its first stdout write (host output-guard) and no wake chain
-			// can survive that. reapOwnedIfDrained reaps it once the subtree
-				// drains; shutdown still terminates everything at quit.
-				liveChildren.delete(record.runId);
+				// on its first stdout write (host output-guard) and no wake chain
+				// can survive that. While lingering it stays a live target: the
+				// handle is kept so messages and notifications wake the same
+				// session instead of killing it and orphaning its subtree.
+				// reapOwnedIfDrained reaps it once the subtree drains; shutdown
+				// still terminates everything at quit.
 				if (subtreeDrained(context.agentDir, record.runId)) {
+					liveChildren.delete(record.runId);
 					try {
 						launchedChild.stdin.end();
 					} catch {
