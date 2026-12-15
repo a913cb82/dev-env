@@ -945,6 +945,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					continue;
 				}
 				if (latest.parentRunId !== runtime.runId) {
+					// The direct parent is already being resumed by its own fresh
+					// session (or is still live). Leave this marker for that parent:
+					// adopting here would steal the child into the root tree.
+					const parent = getCachedRecords(agentDir).find((item) => item.runId === latest.parentRunId);
+					if (parent && !isTerminalStatus(parent.status)) continue;
 					// Adoption stays visible: tag the previous parent and keep the
 					// sibling name unique so the adopted run never looks promoted
 					// and its path never goes ambiguous.

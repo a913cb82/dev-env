@@ -3333,6 +3333,42 @@ function check(name, cond, extra) {
 				await new Promise((resolve) => lingeringProc.once("close", resolve));
 			}
 		}
+		// A nested reload resumes top-down: the root restarts its child, and
+		// leaves the grandchild's marker for that child's fresh session instead
+		// of stealing the grandchild into the root tree.
+		{
+			const agentDir = rlUse("nested-reload");
+			const parent = "nested-parent";
+			const childId = "nested-child";
+			const grandId = "nested-grand";
+			registry.saveRecord(agentDir, mk(childId, parent, {
+				rootRunId: parent, cwd: sandbox, status: "cancelled", executionId: "exec-child",
+			}));
+			registry.saveRecord(agentDir, mk(grandId, childId, {
+				rootRunId: parent, cwd: sandbox, depth: 2, status: "cancelled", executionId: "exec-grand",
+			}));
+			registry.markReloadInterrupted(agentDir, { runId: childId, parentRunId: parent, executionId: "exec-child" });
+			registry.markReloadInterrupted(agentDir, { runId: grandId, parentRunId: childId, executionId: "exec-grand" });
+			const nestedGate = newGateDir("nested-reload");
+			const ext = rlBoot();
+			await withEnv({ FAKE_GATE_DIR: nestedGate }, async () => {
+				await ext.handlers.get("session_start")({ reason: "reload" }, rlStartCtx(parent));
+				await waitGate(nestedGate, childId, 1);
+				await tick();
+				await tick();
+				const grand = registry.readRecords(agentDir).find((r) => r.runId === grandId);
+				check("nested reload leaves the grandchild for its resumed parent",
+					grand?.parentRunId === childId && grand.status === "cancelled" && grand.adoptedFrom === undefined
+					&& registry.readReloadInterrupted(agentDir, grandId) !== undefined,
+					JSON.stringify({ parent: grand?.parentRunId, status: grand?.status, adopted: grand?.adoptedFrom, marker: !!registry.readReloadInterrupted(agentDir, grandId) }));
+				releaseGate(nestedGate, childId, 1);
+				for (const runId of [grandId]) {
+					try { releaseGate(nestedGate, runId, 1); } catch { /* not launched */ }
+				}
+			});
+			await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
+			registry.clearReloadInterrupted(agentDir, grandId);
+		}
 		// An orphan (settled parent, live grandchild) is adopted and resumed.
 		{
 			const agentDir = rlUse("orphan");
