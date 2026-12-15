@@ -10,6 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { isUsageSummary, sanitizeRunId } from "./types.ts";
 import type { AgentRecord, AgentStatus, SubagentMessageMode } from "./types.ts";
 
 const TERMINAL = new Set<AgentStatus>(["completed", "failed", "cancelled"]);
@@ -31,16 +32,12 @@ export function registryDir(agentDir: string): string {
 	return join(agentDir, "subagents", "runs");
 }
 
-function safeRunId(runId: string): string {
-	return runId.replace(/[^a-zA-Z0-9._-]/g, "_");
-}
-
 function recordPath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.json`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.json`);
 }
 
 function markerPath(agentDir: string, runId: string, kind: "cancelled" | "closed"): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.${kind}`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.${kind}`);
 }
 
 function atomicWrite(target: string, contents: string): void {
@@ -94,7 +91,7 @@ export function executionResultKey(record: Pick<AgentRecord, "runId" | "executio
 export function markFooterDismissed(agentDir: string, record: Pick<AgentRecord, "runId" | "executionId">, viewerRunId: string, key: string): void {
 	mkdirSync(registryDir(agentDir), { recursive: true, mode: 0o700 });
 	atomicWrite(
-		join(registryDir(agentDir), `${safeRunId(record.runId)}.${safeRunId(record.executionId ?? "legacy")}.footerDismissed.${safeRunId(viewerRunId)}`),
+		join(registryDir(agentDir), `${sanitizeRunId(record.runId)}.${sanitizeRunId(record.executionId ?? "legacy")}.footerDismissed.${sanitizeRunId(viewerRunId)}`),
 		`${key}\n`,
 	);
 	bumpGeneration(agentDir);
@@ -103,7 +100,7 @@ export function markFooterDismissed(agentDir: string, record: Pick<AgentRecord, 
 /** Stored observation keys dismissed by this viewer. */
 export function listFooterDismissed(agentDir: string, viewerRunId: string): string[] {
 	const dir = registryDir(agentDir);
-	const suffix = `.footerDismissed.${safeRunId(viewerRunId)}`;
+	const suffix = `.footerDismissed.${sanitizeRunId(viewerRunId)}`;
 	let entries: string[];
 	try {
 		entries = readdirSync(dir);
@@ -125,7 +122,7 @@ export function listFooterDismissed(agentDir: string, viewerRunId: string): stri
 }
 
 function resultStatePath(agentDir: string, record: AgentRecord, flag: ResultStateFlag): string {
-	return join(registryDir(agentDir), `${safeRunId(record.runId)}.${safeRunId(record.executionId ?? "legacy")}.${flag}`);
+	return join(registryDir(agentDir), `${sanitizeRunId(record.runId)}.${sanitizeRunId(record.executionId ?? "legacy")}.${flag}`);
 }
 
 /**
@@ -222,7 +219,7 @@ export interface ReloadInterruptMarker {
 }
 
 function reloadInterruptPath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.reloadInterrupted`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.reloadInterrupted`);
 }
 
 export interface MeshOfflineMarker {
@@ -235,7 +232,7 @@ export interface MeshOfflineMarker {
 }
 
 function meshOfflinePath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.mesh-offline`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.mesh-offline`);
 }
 
 /** Record that this run's mesh socket failed to bind. Headless sessions
@@ -260,7 +257,7 @@ export function clearMeshOffline(agentDir: string, runId: string): void {
 }
 
 function interruptingPath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.interrupting`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.interrupting`);
 }
 
 /** Mark an owned run's current turn as aborted by a supervision-line
@@ -409,7 +406,7 @@ function randomToken(): string {
 export async function withRecordLock<T>(agentDir: string, runId: string, operation: () => T | Promise<T>): Promise<T> {
 	const dir = registryDir(agentDir);
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const lock = join(dir, `${safeRunId(runId)}.lock`);
+	const lock = join(dir, `${sanitizeRunId(runId)}.lock`);
 	const token = `${process.pid}-${randomToken()}`;
 	const deadline = Date.now() + LOCK_WAIT_MS;
 	while (true) {
@@ -460,14 +457,6 @@ export async function withRecordLock<T>(agentDir: string, runId: string, operati
 			// A stale-lock recovery may already have moved this lock aside.
 		}
 	}
-}
-
-function isUsageSummary(value: unknown): value is AgentRecord["usage"] {
-	if (!value || typeof value !== "object") return false;
-	const usage = value as Record<string, unknown>;
-	return ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"].every(
-		(field) => typeof usage[field] === "number" && Number.isFinite(usage[field] as number) && (usage[field] as number) >= 0,
-	);
 }
 
 function isRecord(value: unknown): value is AgentRecord {
@@ -687,7 +676,7 @@ export interface PendingAgentMessage {
 }
 
 function pendingPath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.pending.json`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.pending.json`);
 }
 
 function isValidMessageLog(value: unknown): value is AgentMessageLog {
@@ -892,7 +881,7 @@ export function pruneRecords(agentDir: string, options: PruneOptions = {}): Prun
 		}
 	};
 	for (const record of doomedAll) {
-		const prefix = `${safeRunId(record.runId)}.`;
+		const prefix = `${sanitizeRunId(record.runId)}.`;
 		for (const name of entries) {
 			if (name === `${prefix.slice(0, -1)}.json` || (name.startsWith(prefix) && isPrunableSidecar(name))) {
 				removeFile(name);
@@ -915,6 +904,9 @@ export function pruneRecords(agentDir: string, options: PruneOptions = {}): Prun
 	return { pruned: doomedAll.map((record) => record.runId), kept: retained };
 }
 
+const byStartedAt = (a: AgentRecord, b: AgentRecord) =>
+	Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.runId.localeCompare(b.runId);
+
 export function descendantsOf(records: readonly AgentRecord[], parentRunId: string): AgentRecord[] {
 	const children = new Map<string, AgentRecord[]>();
 	for (const record of records) {
@@ -923,7 +915,7 @@ export function descendantsOf(records: readonly AgentRecord[], parentRunId: stri
 		children.set(record.parentRunId, list);
 	}
 	for (const list of children.values()) {
-		list.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+		list.sort(byStartedAt);
 	}
 	const result: AgentRecord[] = [];
 	const visited = new Set<string>([parentRunId]);
@@ -953,7 +945,7 @@ export function resolveAgentRecord(records: readonly AgentRecord[], target: stri
 
 export function childrenOf(records: readonly AgentRecord[], parentRunId: string): AgentRecord[] {
 	const result = records.filter((record) => record.parentRunId === parentRunId);
-	result.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+	result.sort(byStartedAt);
 	return result;
 }
 
@@ -1092,7 +1084,7 @@ export interface AgentMessageLog {
 const MESSAGE_LOG_TEXT_CAP = 1000;
 
 function messagesPath(agentDir: string, runId: string): string {
-	return join(registryDir(agentDir), `${safeRunId(runId)}.messages.json`);
+	return join(registryDir(agentDir), `${sanitizeRunId(runId)}.messages.json`);
 }
 
 /** Append-only audit of cross messages received by a run. Lock-free: one

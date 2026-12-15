@@ -32,7 +32,7 @@ export interface DeliverMessageOptions {
 }
 
 export type DeliveryResult =
-	| { kind: "delivered"; channel: SubagentSendChannel; record: AgentRecord; failed: AgentRecord[]; text: string }
+	| { kind: "delivered"; channel: SubagentSendChannel | "stopped"; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "queued"; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "resumed"; record: AgentRecord; failed: AgentRecord[]; text: string }
 	| { kind: "root"; runId: string; failed: AgentRecord[]; text: string }
@@ -73,7 +73,8 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 	}
 	const text = failed.length > 0 && options.forwardedText ? options.forwardedText(failed, options.text) : options.text;
 	if (options.forbidSelf && ((target && target.runId === options.fromRunId) || (!target && rootRunId === options.fromRunId))) {
-		return { kind: "self", record: target, failed, text };
+		const current = target ? rows.find((record) => record.runId === target!.runId) ?? target : undefined;
+		return { kind: "self", record: current, failed, text };
 	}
 
 	const serializedMode: SubagentMessageMode = mode === "interrupt" ? "steer" : mode;
@@ -135,7 +136,7 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 	if (!isTerminalStatus(target.status)) return { kind: "unreachable", record: target, failed, text };
 	if (options.resume.canLaunch && !options.resume.canLaunch()) return { kind: "gate-full", record: target, failed, text };
 	try {
-		await resumeSubagent(target, text, options.resume.buildContext(target), serializedMode);
+		await resumeSubagent(target, text, options.resume.buildContext(target));
 	} catch (error) {
 		return { kind: "resume-failed", record: target, failed, text, error: errorOf(error) };
 	}

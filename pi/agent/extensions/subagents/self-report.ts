@@ -1,8 +1,8 @@
 import { isProcessAlive, isTerminalStatus, readRecords, saveRecord } from "./registry.ts";
-export { shouldSkipOwnerWrite } from "./registry.ts";
 import type { SpawnContext } from "./spawn-agent.ts";
 import { deliverMessage } from "./delivery.ts";
 import { EMPTY_USAGE, type AgentRecord, type UsageSummary } from "./types.ts";
+export { shouldSkipOwnerWrite } from "./registry.ts";
 
 /** Self-reported completion for orphaned subagents.
  *

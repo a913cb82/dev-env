@@ -99,6 +99,19 @@ export interface SpawnAgentInput {
  * starts a turn instead of stranding the message in a queue no run drains. */
 export type SubagentMessageMode = "steer" | "followUp" | "interrupt";
 
+/** One filename-safe token shared by registry sidecars, audit logs, and mesh sockets. */
+export function sanitizeRunId(runId: string): string {
+	return runId.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export function isUsageSummary(value: unknown): value is UsageSummary {
+	if (!value || typeof value !== "object") return false;
+	const usage = value as Record<string, unknown>;
+	return ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"].every(
+		(field) => typeof usage[field] === "number" && Number.isFinite(usage[field] as number) && (usage[field] as number) >= 0,
+	);
+}
+
 export function normalizeMessageMode(value: unknown): SubagentMessageMode {
 	if (value === undefined) return "steer";
 	if (value === "steer" || value === "followUp" || value === "interrupt") return value;

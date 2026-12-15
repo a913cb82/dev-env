@@ -1,4 +1,5 @@
 import { descendantsOf } from "./registry.ts";
+import { EMPTY_USAGE, isUsageSummary } from "./types.ts";
 import type { AgentRecord, UsageSummary } from "./types.ts";
 
 /**
@@ -37,10 +38,6 @@ export interface AttributedUsage {
 	};
 }
 
-export function emptyUsage(): UsageSummary {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
-}
-
 function addInto(target: UsageSummary, source: UsageSummary): void {
 	target.input += source.input;
 	target.output += source.output;
@@ -52,7 +49,7 @@ function addInto(target: UsageSummary, source: UsageSummary): void {
 
 /** Own usage plus every descendant's, summed field-by-field. Cumulative across executions, so resumption needs no baseline. */
 export function subtreeUsage(records: readonly AgentRecord[], runId: string): UsageSummary {
-	const total = emptyUsage();
+	const total: UsageSummary = { ...EMPTY_USAGE };
 	const root = records.find((record) => record.runId === runId);
 	if (root) addInto(total, root.usage);
 	for (const record of descendantsOf(records, runId)) addInto(total, record.usage);
@@ -68,14 +65,6 @@ export function toPiUsage(total: UsageSummary): AttributedUsage {
 		totalTokens: total.totalTokens,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: total.cost },
 	};
-}
-
-function isValidReportedVector(value: unknown): value is UsageSummary {
-	if (!value || typeof value !== "object") return false;
-	const v = value as Record<string, unknown>;
-	return ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"].every(
-		(field) => typeof v[field] === "number" && Number.isFinite(v[field] as number) && (v[field] as number) >= 0,
-	);
 }
 
 function maxVector(a: UsageSummary, b: UsageSummary): UsageSummary {
@@ -108,7 +97,7 @@ export function rebuildFloor(entries: readonly unknown[]): CostFloor {
 			: undefined;
 		if (!reported || typeof reported !== "object") continue;
 		for (const [runId, vector] of Object.entries(reported as Record<string, unknown>)) {
-			if (!isValidReportedVector(vector)) continue;
+			if (!isUsageSummary(vector)) continue;
 			const prev = floor.get(runId);
 			floor.set(runId, prev ? maxVector(prev, vector) : { ...vector });
 		}
@@ -149,7 +138,7 @@ export function computeFlush(
 		) {
 			continue;
 		}
-		if (!aggregate) aggregate = emptyUsage();
+		if (!aggregate) aggregate = { ...EMPTY_USAGE };
 		aggregate.input += Math.max(0, delta.input);
 		aggregate.output += Math.max(0, delta.output);
 		aggregate.cacheRead += Math.max(0, delta.cacheRead);

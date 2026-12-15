@@ -160,6 +160,9 @@ function fireSettled(context: SpawnContext, record: AgentRecord): void {
 	}
 }
 
+/** Which transport carried a subagent message: the owned live RPC channel,
+ * the starting-process queue, or the socket mesh. `false` means undelivered. */
+export type SubagentSendChannel = "live" | "starting" | "mesh";
 /** Send to any live session: owned children use the direct RPC channel,
  * everything else goes over the socket mesh. `steer` (default) applies after
  * the current tool call, `followUp` waits for settle, `interrupt` stops the
@@ -170,9 +173,6 @@ function fireSettled(context: SpawnContext, record: AgentRecord): void {
  * failed child returns false (the caller forwards to its parent), and an
  * unreachable child with no process returns false so the caller resumes it
  * from transcript (or parks it when queued/starting). */
-/** Which transport carried a subagent message: the owned live RPC channel,
- * the starting-process queue, or the socket mesh. `false` means undelivered. */
-export type SubagentSendChannel = "live" | "starting" | "mesh";
 export async function sendSubagentMessage(record: AgentRecord, message: string, signal?: AbortSignal, mode: SubagentMessageMode = "steer", sender?: MeshSender): Promise<SubagentSendChannel | "stopped" | false> {
 	if (signal?.aborted) throw new Error("Subagent message was aborted");
 	mode = normalizeMessageMode(mode);
@@ -327,13 +327,18 @@ function canonicalModel(model: ScopedModelCapability): string {
 	return `${model.provider}/${model.id}`;
 }
 
+function matchScopedModel(model: string, scopedModels: readonly ScopedModelCapability[]): { exact?: string; bareMatches: ScopedModelCapability[] } {
+	const normalized = model.toLowerCase();
+	const exact = scopedModels.find((item) => canonicalModel(item).toLowerCase() === normalized);
+	if (exact) return { exact: canonicalModel(exact), bareMatches: [] };
+	return { bareMatches: scopedModels.filter((item) => item.id.toLowerCase() === normalized) };
+}
+
 /** Canonicalize a requested model against a nonempty parent model scope. */
 export function resolveChildModel(model: string, scopedModels: readonly ScopedModelCapability[]): string {
 	if (scopedModels.length === 0) return model;
-	const normalized = model.toLowerCase();
-	const exact = scopedModels.find((item) => canonicalModel(item).toLowerCase() === normalized);
-	if (exact) return canonicalModel(exact);
-	const bareMatches = scopedModels.filter((item) => item.id.toLowerCase() === normalized);
+	const { exact, bareMatches } = matchScopedModel(model, scopedModels);
+	if (exact) return exact;
 	if (bareMatches.length === 1) return canonicalModel(bareMatches[0]!);
 	if (bareMatches.length > 1) {
 		throw new Error(`Subagent model "${model}" is ambiguous within the creating session's model scope`);
@@ -348,10 +353,8 @@ export function resolveChildModel(model: string, scopedModels: readonly ScopedMo
  * --model, which pi resolves independently of the --models scope. */
 export function resolveInheritedModel(model: string, scopedModels: readonly ScopedModelCapability[]): string {
 	if (scopedModels.length === 0) return model;
-	const normalized = model.toLowerCase();
-	const exact = scopedModels.find((item) => canonicalModel(item).toLowerCase() === normalized);
-	if (exact) return canonicalModel(exact);
-	const bareMatches = scopedModels.filter((item) => item.id.toLowerCase() === normalized);
+	const { exact, bareMatches } = matchScopedModel(model, scopedModels);
+	if (exact) return exact;
 	return bareMatches.length === 1 ? canonicalModel(bareMatches[0]!) : model;
 }
 
@@ -754,10 +757,8 @@ export async function resumeSubagent(
 	record: AgentRecord,
 	message: string,
 	context: SpawnContext,
-	_mode: SubagentMessageMode = "steer",
 	options: { claimReloadMarker?: boolean } = {},
 ): Promise<AgentRecord> {
-	normalizeMessageMode(_mode);
 	if (context.signal?.aborted) throw new Error("Subagent message was aborted");
 	const latest = readRecords(context.agentDir).find((candidate) => candidate.runId === record.runId) ?? record;
 	if (!isTerminalStatus(latest.status)) {
@@ -768,8 +769,8 @@ export async function resumeSubagent(
 	}
 	// Reap any straggler process before a new writer opens the same session.
 	// Terminal + liveChildren means leftover, not running: the record already
-	// settled, so terminate and continue.
-	liveChildren.delete(record.runId);
+	// settled, so terminate and continue. Keep the handle until the old
+	// process closes so its close event cannot delete the new execution's.
 	await terminateOwnedSubagents([record.runId]);
 	let reset!: AgentRecord;
 	await withRecordLock(context.agentDir, record.runId, () => {
@@ -851,19 +852,24 @@ async function runSubagentProcess(
 ): Promise<void> {
 	let release: (() => void) | undefined;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
+	const clearFlushTimer = () => {
+		if (!flushTimer) return;
+		clearTimeout(flushTimer);
+		flushTimer = undefined;
+	};
 	const publish = () => {
 		Object.assign(record, saveRecord(context.agentDir, record));
 		context.onRecord?.(record);
 	};
 	const publishClosed = () => {
+		clearFlushTimer();
 		Object.assign(record, clearRecordPid(context.agentDir, record));
 		context.onRecord?.(record);
 	};
 	const diskCancelled = () => isRecordCancelled(context.agentDir, record.runId);
 	const schedulePublish = (immediate = false) => {
 		if (immediate) {
-			if (flushTimer) clearTimeout(flushTimer);
-			flushTimer = undefined;
+			clearFlushTimer();
 			publish();
 			return;
 		}
@@ -876,6 +882,7 @@ async function runSubagentProcess(
 		}
 	};
 	const settle = (status: AgentRecord["status"], detail?: string) => {
+		clearFlushTimer();
 		if (diskCancelled()) status = "cancelled";
 		record.status = status;
 		record.activity = status;
@@ -1024,13 +1031,6 @@ async function runSubagentProcess(
 				failTransport(error instanceof Error ? error : new Error(String(error)));
 			}
 		};
-		/** Rejection marker: the child explicitly refused the command, so no new
-		 * turn will start (unlike aborts and transport failures, where a turn may
-		 * still be running). Lets sendMessage restore pre-send status. */
-		const rpcRefused = (error: Error): Error => {
-			(error as Error & { rpcRefused?: boolean }).rpcRefused = true;
-			return error;
-		};
 		const send = (
 			command: Record<string, unknown>,
 			options: { signal?: AbortSignal; deadline?: number } = {},
@@ -1063,7 +1063,7 @@ async function runSubagentProcess(
 				timer.unref?.();
 				const onAbort = options.signal ? () => finish(new Error(`${commandName} was aborted`)) : undefined;
 				pending.set(id, { resolve: resolveCommand, reject: rejectCommand, timer, signal: options.signal, onAbort });
-				options.signal?.addEventListener("abort", onAbort!, { once: true });
+				if (onAbort) options.signal?.addEventListener("abort", onAbort, { once: true });
 				writeLine({ ...command, id }, id);
 			});
 		};
@@ -1095,6 +1095,7 @@ async function runSubagentProcess(
 			},
 			sendMessage(message: string, signal?: AbortSignal, mode: SubagentMessageMode = "steer") {
 				mode = normalizeMessageMode(mode);
+				const streamingBehavior = mode === "interrupt" ? "steer" : mode;
 				signal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
 				const result = messageQueue.then(async () => {
 					if (signal?.aborted) throw new Error("Subagent message was aborted");
@@ -1104,7 +1105,7 @@ async function runSubagentProcess(
 					// prompt + streamingBehavior IS pi-native steering/follow-up while
 					// the child streams (session queues via steer()/followUp()). A
 					// settled-but-lingering session takes the prompt as a new turn.
-					await send({ type: "prompt", message, streamingBehavior: mode }, { signal });
+					await send({ type: "prompt", message, streamingBehavior }, { signal });
 				});
 				messageQueue = result.catch(() => {});
 				return result;
@@ -1147,7 +1148,7 @@ async function runSubagentProcess(
 				pending.delete(event.id);
 				cleanupPending(request);
 				if (event.success) request.resolve(event);
-				else request.reject(rpcRefused(new Error(event.error || `${event.command || "RPC command"} failed`)));
+				else request.reject(new Error(event.error || `${event.command || "RPC command"} failed`));
 				return;
 			}
 			if (event.type === "extension_ui_request" && typeof event.id === "string") {
@@ -1179,10 +1180,7 @@ async function runSubagentProcess(
 					// The session finalized its own record at before_settle (the
 					// canonical completion path). Sync the monitor snapshot and do
 					// not write a competing owner record.
-					if (flushTimer) {
-						clearTimeout(flushTimer);
-						flushTimer = undefined;
-					}
+					clearFlushTimer();
 					Object.assign(record, onDisk);
 					context.onRecord?.(record);
 				} else if (record.status === "cancelled" || diskCancelled()) {
@@ -1192,10 +1190,7 @@ async function runSubagentProcess(
 					// target already holds the interrupt text to start as the next
 					// turn. Keep the record and process alive; the next agent_start
 					// updates status as that turn begins.
-					if (flushTimer) {
-						clearTimeout(flushTimer);
-						flushTimer = undefined;
-					}
+					clearFlushTimer();
 					record.status = "thinking";
 					record.activity = "thinking";
 					record.currentTool = undefined;
@@ -1234,7 +1229,7 @@ async function runSubagentProcess(
 				// reapOwnedIfDrained reaps it once the subtree drains; shutdown
 				// still terminates everything at quit.
 				if (subtreeDrained(context.agentDir, record.runId)) {
-					liveChildren.delete(record.runId);
+					if (liveChildren.get(record.runId) === liveChild) liveChildren.delete(record.runId);
 					try {
 						launchedChild.stdin.end();
 					} catch {
@@ -1281,7 +1276,7 @@ async function runSubagentProcess(
 			closing = true;
 			lifetime.abort();
 			clearInterrupting(context.agentDir, record.runId);
-			liveChildren.delete(record.runId);
+			if (liveChildren.get(record.runId) === liveChild) liveChildren.delete(record.runId);
 			consumeStdout(stdoutDecoder.end());
 			stderr = `${stderr}${stderrDecoder.end()}`.slice(-STDERR_LIMIT);
 			if (!transportError && lineLength) processLine(lineParts.join(""));
@@ -1370,7 +1365,7 @@ async function runSubagentProcess(
 			throw error;
 		}
 	} finally {
-		if (flushTimer) clearTimeout(flushTimer);
+		clearFlushTimer();
 		release?.();
 	}
 }

@@ -1270,6 +1270,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		promptSnippet: "Message any subagent",
 		parameters: SendSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (!runtime) throw new Error("Subagent extension settings failed to initialize");
 			await ensureMeshBound(ctx?.ui);
 			const mode = normalizeMessageMode(params.mode);
 			const agentDir = getAgentDir();

@@ -4,6 +4,8 @@
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { sanitizeRunId } from "./types.ts";
+export { sanitizeRunId };
 
 export const MESH_PROTOCOL_VERSION = 1;
 export const DEFAULT_MESH_MAX_LINE_CHARS = 64 * 1024 * 1024;
@@ -57,10 +59,6 @@ export interface MeshSendOptions {
 let messageCounter = 0;
 
 let ownerTokenCounter = 0;
-
-export function sanitizeRunId(runId: string): string {
-	return runId.replace(/[^A-Za-z0-9_-]/g, "_");
-}
 
 /** Probe whether anything listens on a socket path (fast fail for dead files). */
 function isSocketConnectable(socketPath: string, timeoutMs: number): Promise<boolean> {

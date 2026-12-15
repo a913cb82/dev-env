@@ -66,7 +66,3 @@ export function syncTerminalProgress(
 	}
 }
 
-/** Pi's own progress window (its turn_start→agent_end) is tracked by the
- * extension instance and handed to the widget as a reader: while it drives,
- * the widget yields the indicator silently. Kept out of this module so the
- * driver stays a pure edge-triggered function of its inputs. */
