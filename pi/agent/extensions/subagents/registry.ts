@@ -262,9 +262,9 @@ function interruptingPath(agentDir: string, runId: string): string {
 
 /** Mark an owned run's current turn as aborted by a supervision-line
  * interrupt. The aborted settle is then a pause (the target continues with the
- * interrupt text), not a terminal cancellation. The run's own extension clears
- * the marker in agent_start; a dead target leaves only an orphan marker that
- * prune sweeps. */
+ * interrupt text), not a terminal cancellation. The parent monitor clears the
+ * marker on that settle; resume and shutdown clear it defensively, and prune
+ * sweeps an orphan marker left by a dead target. */
 export function markInterrupting(agentDir: string, runId: string): void {
 	mkdirSync(registryDir(agentDir), { recursive: true, mode: 0o700 });
 	const target = interruptingPath(agentDir, runId);
@@ -369,7 +369,7 @@ export function listReloadInterrupted(agentDir: string): ReloadInterruptMarker[]
 			const value = JSON.parse(readFileSync(target, "utf8")) as Partial<ReloadInterruptMarker>;
 			if (value?.version === 1 && typeof value.runId === "string" && typeof value.interruptedAt === "string") {
 				markers.push(value as ReloadInterruptMarker);
-			continue;
+				continue;
 			}
 		} catch {
 			// Corrupt marker below.
@@ -498,6 +498,19 @@ export function isProcessAlive(pid: number | undefined): boolean {
 	}
 }
 
+function reconcileDeadProcess(record: AgentRecord): AgentRecord {
+	if (TERMINAL.has(record.status) || !record.pid || isProcessAlive(record.pid)) return record;
+	return {
+		...record,
+		status: "failed",
+		activity: "process exited unexpectedly",
+		error: record.error ?? "Subagent process is no longer running",
+		// Reuse the last write stamp: a synthetic terminal time that changes on
+		// every read would keep changing the result key and re-notify forever.
+		finishedAt: record.finishedAt ?? record.updatedAt,
+	};
+}
+
 export function readRecords(agentDir: string): AgentRecord[] {
 	const dir = registryDir(agentDir);
 	if (!existsSync(dir)) return [];
@@ -507,18 +520,7 @@ export function readRecords(agentDir: string): AgentRecord[] {
 		try {
 			const value: unknown = JSON.parse(readFileSync(join(dir, name), "utf8"));
 			if (!isRecord(value)) continue;
-			const marked = applyMarkers(agentDir, value);
-			if (!TERMINAL.has(marked.status) && marked.pid && !isProcessAlive(marked.pid)) {
-				records.push({
-					...marked,
-					status: "failed",
-					activity: "process exited unexpectedly",
-					error: marked.error ?? "Subagent process is no longer running",
-					finishedAt: marked.finishedAt ?? new Date().toISOString(),
-				});
-			} else {
-				records.push(marked);
-			}
+			records.push(reconcileDeadProcess(applyMarkers(agentDir, value)));
 		} catch {
 			// A malformed or half-cleaned record must not break the whole footer.
 		}
@@ -617,15 +619,9 @@ export function recordCacheDebug(): { entries: number; hits: number; misses: num
 function refreshLiveness(records: AgentRecord[]): AgentRecord[] {
 	let changed = false;
 	const out = records.map((record) => {
-		if (TERMINAL.has(record.status) || !record.pid || isProcessAlive(record.pid)) return record;
-		changed = true;
-		return {
-			...record,
-			status: "failed" as AgentRecord["status"],
-			activity: "process exited unexpectedly",
-			error: record.error ?? "Subagent process is no longer running",
-			finishedAt: record.finishedAt ?? new Date().toISOString(),
-		};
+		const current = reconcileDeadProcess(record);
+		if (current !== record) changed = true;
+		return current;
 	});
 	return changed ? out : records;
 }

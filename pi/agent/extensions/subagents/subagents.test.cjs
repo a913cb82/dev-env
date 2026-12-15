@@ -1866,6 +1866,7 @@ function check(name, cond, extra) {
 	registry.saveRecord(agentDir2, mk("stale", "root", { status: "running_tool", pid: 2147483647 }));
 	const stale = registry.readRecords(agentDir2).find((r) => r.runId === "stale");
 	check("dead pid reconciled to failed", stale && stale.status === "failed", stale && stale.status);
+	check("synthetic failed stamp is stable", stale?.finishedAt === stale?.updatedAt, JSON.stringify({ finishedAt: stale?.finishedAt, updatedAt: stale?.updatedAt }));
 
 	// --- events ---
 	const rec = mk("x", "root", { status: "starting", activity: "starting" });
