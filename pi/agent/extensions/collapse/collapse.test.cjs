@@ -1459,6 +1459,18 @@ function clickFirstRow(comp) {
       { expanded: false, isPartial: false }, theme, ctx("e1", args));
     const withCount = wrapped.renderCall(args, theme, ctx("e1", args)).render(90);
     check("generic row shows count", withCount[1].includes("2.4k"), JSON.stringify(withCount[1]));
+    // A generic row with arguments too long for the row reports the live
+    // argument count dot the same way built-ins do when their tail was cut.
+    resetTrace();
+    const longTool = rows.collapseDefinition({ ...bare, name: "long_args_tool" }, piE);
+    const largs = { query: "find", payload: "x".repeat(400) };
+    const lctx = { ...ctx("e-long", largs), isPartial: true, executionStarted: true, argsComplete: false };
+    openRun(longTool.renderCall(largs, theme, lctx));
+    const liveRow = longTool.renderCall(largs, theme, lctx).render(90);
+    const liveText = liveRow[1] === undefined ? "" : plainText(liveRow[1]);
+    check("generic live row shows streaming argument count when cut",
+      liveText.includes("long_args_tool") && /\d\.\dk/.test(liveText),
+      JSON.stringify({ liveRow, liveText }));
   }
 
   // 21b. The opt-in slot: collapse publishes a wrapper other extensions can
@@ -7362,6 +7374,81 @@ function clickFirstRow(comp) {
     } finally {
       labelsLib.setActiveTheme(undefined);
       columns.restore();
+    }
+  }
+
+  // 127. Visible and click-opened stock boxes follow outputPad=0: the box
+  // must lose its 1-cell left pad just like Pi's own contentBox.
+  {
+    const read = pi.tools.get("read");
+    const args = { path: "/path/to/file" };
+    const savedPad = pi._pad;
+    const savedHidden = pi._hidden;
+    try {
+      pi._hidden = false;
+      pi._pad = 0;
+      resetTrace();
+      const { ctx } = callContext({ args, outputPad: 0 });
+      const lines = read.renderCall(args, ansiTheme, ctx).render(40).map(plainText);
+      const visibleContent = lines.find((line) => line.includes("/path/to/file"));
+      check("visible stock box honors context outputPad 0",
+        !!visibleContent && !visibleContent.startsWith(" "), JSON.stringify(lines));
+
+      pi._hidden = true;
+      pi._pad = 0;
+      resetTrace();
+      const state = {};
+      const { ctx: octx } = callContext({
+        args, state, outputPad: 0, expanded: true, isPartial: false,
+      });
+      read.renderCall(args, ansiTheme, octx);
+      read.renderResult(textResult(5300), { expanded: true, isPartial: false }, ansiTheme, octx);
+      openRun(read.renderCall(args, ansiTheme, octx));
+      clickFirstRow(read.renderCall(args, ansiTheme, octx));
+      const opened = read.renderCall(args, ansiTheme, octx).render(40).map(plainText);
+      const content = opened.find((line) => line.includes("/path/to/file"));
+      check("opened stock box honors context outputPad 0",
+        !!content && !content.startsWith(" "), JSON.stringify(opened));
+    } finally {
+      pi._pad = savedPad;
+      pi._hidden = savedHidden;
+      resetTrace();
+    }
+  }
+
+  // 128. A transient stock-renderer failure must not commit the paint gate:
+  // the next render retries and shows the row instead of freezing the old
+  // frame forever.
+  {
+    const mod = await reuseIndex();
+    resetTrace = mod.resetTraceState ?? resetTrace;
+    const tui = await jiti.import("@earendil-works/pi-tui");
+    let calls = 0;
+    const wrapped = mod.collapseDefinition({
+      name: "flaky_paint_tool",
+      description: "",
+      parameters: {},
+      async execute() {},
+      renderCall() {
+        calls++;
+        if (calls === 1) throw new Error("renderer boom");
+        return new tui.Text("FLAKY BODY VISIBLE", 0, 0);
+      },
+      renderResult() {
+        return new tui.Text("", 0, 0);
+      },
+    }, pi);
+    try {
+      const { ctx } = callContext({ args: {}, toolCallId: "flaky-paint-1" });
+      const comp = wrapped.renderCall({}, theme, ctx);
+      openRun(comp);
+      clickFirstRow(comp); // first paint attempt throws inside the stock renderer
+      const retry = comp.render(100).map(plainText).join("\n");
+      check("failed paint retries on the next render",
+        calls >= 2 && retry.includes("FLAKY BODY VISIBLE"),
+        JSON.stringify({ calls, retry }));
+    } finally {
+      resetTrace();
     }
   }
 

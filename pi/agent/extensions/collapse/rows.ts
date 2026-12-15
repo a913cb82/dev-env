@@ -60,6 +60,8 @@ const EMPTY_LINES: string[] = [];
 /** Working-spinner quantum: Pi Loader's own 80ms cadence and braille frames.
  *  Same speed, arbitrary phase — see the note on breatheFrame. */
 export const BREATHE_MS = WHEEL_MS;
+/** Minimum gap between stream-only repaints of one run. */
+const PAINT_MIN_MS = 70;
 /** Frame at a given moment: absolute wall-clock grid, no epoch, no tracking.
  *  Phase lockstep with Pi's Working spinner was tried across r66-r72 and
  *  abandoned: the tick phase is not observable through the extension API,
@@ -232,10 +234,16 @@ function genericRowFor(args: any): ReturnType<typeof genericToolRow> {
   return genericToolRow(args);
 }
 
-function genericLeft(theme: Theme, name: string, args: any, isError: boolean, budget: number): string {
+function genericLeft(
+  theme: Theme,
+  name: string,
+  args: any,
+  isError: boolean,
+  budget: number,
+): { text: string; cut: boolean } {
   const row = genericRowFor(args);
   const head = toolHead(theme, row.primary ? `${name} ` : name, isError);
-  return fillPairs(theme, `${head}${row.primary}`, row.pairs, budget).text;
+  return fillPairs(theme, `${head}${row.primary}`, row.pairs, budget);
 }
 
 /** Row text for any tool: the hand-tuned renderer when we have one, the
@@ -250,9 +258,7 @@ function makeLeftFor(
   live = false,
 ): { text: string; cut: boolean } {
   const known = builtinTools[name];
-  // Generic rows already carry every argument: nothing is hidden, so nothing
-  // is cut.
-  if (!known) return { text: genericLeft(theme, name, args, isError, budget), cut: false };
+  if (!known) return genericLeft(theme, name, args, isError, budget);
   const base = known.left(theme, args, isError);
   // A live row streams what its summary hides; a settled row keeps the calm
   // one-liner (the result count then says all there is to say).
@@ -312,6 +318,12 @@ export const builtinTools: Record<string, BuiltinTool> = {
   },
 };
 
+function normalizedOutputPad(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
 /** Stock content for one opened trace row, boxed like Pi's own section. The
  *  row's own original renderers run against its own persistent state, so
  *  reuse chains (bash timers, edit previews) behave exactly as stock. */
@@ -322,9 +334,10 @@ function buildOpenedRow(
   expanded: boolean,
 ): Component {
   const needsBox = (entry.original.renderShell ?? "default") !== "self";
+  const outputPad = normalizedOutputPad(ownerCtx?.outputPad, 1);
   const fake = {
     ...ownerCtx,
-    outputPad: ownerCtx?.outputPad ?? 1,
+    outputPad,
     cwd: ownerCtx?.cwd ?? process.cwd(),
     args: entry.args,
     state: entry,
@@ -371,7 +384,7 @@ function buildOpenedRow(
     self.addChild(resultInner);
     return self;
   }
-  const box = stockBox(theme, entry, entry.isPartial, entry.isError);
+  const box = stockBox(theme, entry, entry.isPartial, entry.isError, outputPad);
   box.clear();
   box.addChild(callInner);
   if (entry.hasResult) {
@@ -710,25 +723,32 @@ function buildTraceFor(
     const second = active ? Math.floor(Date.now() / 1000) : 0;
     // Fast path: no input moved, no paint. Compare fields rather than
     // building a signature string every frame for every owner.
-    if (
-      seenOwner && current === seenRun && rev === seenRev &&
-      openRun === seenOpen && cols === seenCols && pad === seenPad &&
-      expanded === seenExpanded && liveRev === seenLiveRev &&
-      summary.rowMask === seenRowMask && summary.errorCount === seenErrors &&
-      thinkingMask === seenThinkMask && active === seenActive && second === seenSecond &&
-      themeKey === seenThemeKey
-    ) return false;
-    // The run revision moved but no structural fact did: stream churn.
-    // Terms are user actions and must paint immediately; only argument/
-    // result churn is rate-limited to the breather cadence.
-    const structuralSame =
-      seenOwner && current === seenRun &&
+    const sameGate = (includeRev: boolean): boolean =>
+      seenOwner && current === seenRun && (!includeRev || rev === seenRev) &&
       openRun === seenOpen && cols === seenCols && pad === seenPad &&
       expanded === seenExpanded && liveRev === seenLiveRev &&
       summary.rowMask === seenRowMask && summary.errorCount === seenErrors &&
       thinkingMask === seenThinkMask && active === seenActive && second === seenSecond &&
       themeKey === seenThemeKey;
-    if (structuralSame && active && lastPaintAt !== 0 && Date.now() - lastPaintAt < 70) return false;
+    if (sameGate(true)) return false;
+    // The run revision moved but no structural fact did: stream churn.
+    // Terms are user actions and must paint immediately; only argument/
+    // result churn is rate-limited to the breather cadence.
+    const structuralSame = sameGate(false);
+    if (structuralSame && active && lastPaintAt !== 0 &&
+        Date.now() - lastPaintAt < PAINT_MIN_MS) return false;
+    // paintTrace clears then rebuilds. If a stock renderer throws, restore
+    // the previous children and leave the gate uncommitted so the next render
+    // retries: fail-open means keep the last good frame, not freeze it.
+    const previousChildren = trace.children;
+    try {
+      paintTrace(trace, current, toolCallId, theme, ownerNow, pi);
+    } catch (error) {
+      trace.children = previousChildren;
+      const stack = (error as { stack?: unknown })?.stack;
+      if (process.env.ROWS_DEBUG) console.error("PAINT ERROR", toolCallId, "run", current, stack ?? error);
+      throw error;
+    }
     seenRun = current;
     seenOwner = true;
     seenRev = rev;
@@ -744,18 +764,6 @@ function buildTraceFor(
     seenThinkMask = thinkingMask;
     seenThemeKey = themeKey;
     lastPaintAt = Date.now();
-    // paintTrace clears then rebuilds. If a stock renderer throws, restore
-    // the previous children: fail-open means keep the last good frame, not
-    // blank the transcript (the render catch below only hides the throw).
-    const previousChildren = trace.children;
-    try {
-      paintTrace(trace, current, toolCallId, theme, ownerNow, pi);
-    } catch (error) {
-      trace.children = previousChildren;
-      const stack = (error as { stack?: unknown })?.stack;
-      if (process.env.ROWS_DEBUG) console.error("PAINT ERROR", toolCallId, "run", current, stack ?? error);
-      throw error;
-    }
     return true;
   };
   const paintRender = trace.render.bind(trace);
@@ -788,13 +796,20 @@ function statusBgFn(theme: Theme, isPartial: unknown, isError: unknown): (text: 
  *  Pi's stock contentBox: a single continuous section with no seam. Both
  *  wrappers mutate it in place during the same update pass (Pi always runs
  *  call before result). Reused across passes; bg follows the latest phase. */
-function stockBox(theme: Theme, state: CollapseSlots, isPartial: unknown, isError: unknown): Box {
+function stockBox(
+  theme: Theme,
+  state: CollapseSlots,
+  isPartial: unknown,
+  isError: unknown,
+  paddingX: number,
+): Box {
   let box = state.collapseBox;
   if (!box) {
-    box = new Box(1, 1, statusBgFn(theme, isPartial, isError));
+    box = new Box(paddingX, 1, statusBgFn(theme, isPartial, isError));
     state.collapseBox = box;
   }
   box.setBgFn(statusBgFn(theme, isPartial, isError));
+  box.setPaddingX(paddingX);
   return box;
 }
 
@@ -912,7 +927,10 @@ export function collapseTool(
           new Text("", 0, 0);
         state.collapseCall = inner;
         if (!needsBox) return inner;
-        const box = stockBox(theme, state, context?.isPartial, context?.isError);
+        const box = stockBox(
+          theme, state, context?.isPartial, context?.isError,
+          normalizedOutputPad(context?.outputPad, liveOutputPad(pi)),
+        );
         box.clear();
         box.addChild(inner);
         if (state.collapseResult) box.addChild(state.collapseResult);
@@ -968,7 +986,10 @@ export function collapseTool(
           new Text("", 0, 0);
         state.collapseResult = inner;
         if (!needsBox) return inner;
-        const box = stockBox(theme, state, options?.isPartial, context?.isError);
+        const box = stockBox(
+          theme, state, options?.isPartial, context?.isError,
+          normalizedOutputPad(context?.outputPad, liveOutputPad(pi)),
+        );
         box.clear();
         if (state.collapseCall) box.addChild(state.collapseCall);
         box.addChild(inner);
@@ -1082,6 +1103,7 @@ function textOf(result: any): string {
  *  tools that ship no renderers of their own, so their opened and visible
  *  cells stay stock. */
 function fallbackCall(name: string, args: any, theme: Theme, expanded: boolean): Component {
+  // Mirror Pi's own fallback title styling byte-for-byte (stock uses bold).
   const head = theme.fg("toolTitle", theme.bold(name));
   const body = fallbackArgsText(args, expanded);
   if (!body) return new Text(head, 0, 0);
