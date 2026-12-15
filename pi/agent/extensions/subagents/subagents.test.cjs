@@ -89,6 +89,7 @@ function check(name, cond, extra) {
 	const cost = await jiti.import(path.join(HERE, "cost.ts"));
 	const { SubagentStatusWidget, POLL_MS } = await jiti.import(path.join(HERE, "widget.ts"));
 	const mesh = await jiti.import(path.join(HERE, "mesh.ts"));
+	const delivery = await jiti.import(path.join(HERE, "delivery.ts"));
 	const { default: subagentsExtension } = await jiti.import(path.join(HERE, "index.ts"));
 
 	// --- config ---
@@ -1565,6 +1566,20 @@ function check(name, cond, extra) {
 				const skipped = await helper(queueDir, "q-starting", { from: "root", mode: "steer", text: "late" });
 				check("queued park skips a target that already started", skipped === undefined && (await registry.drainPendingMessages(queueDir, "q-starting")).length === 0);
 			}
+			// An unreachable booting run has already passed its launch drain;
+			// parking a sidecar now would strand the message forever.
+			const unreachableStart = await delivery.deliverMessage({
+				agentDir: queueDir,
+				fromRunId: "root",
+				target: registry.readRecords(queueDir).find((record) => record.runId === "q-starting"),
+				rootRunId: "root",
+				text: "too late to park",
+				mode: "steer",
+				meshWaitMs: 10,
+				queueIfNotStarted: true,
+			});
+			check("unreachable starting target is not parked", unreachableStart.kind === "unreachable" && (await registry.drainPendingMessages(queueDir, "q-starting")).length === 0,
+				JSON.stringify({ kind: unreachableStart.kind, pending: await registry.drainPendingMessages(queueDir, "q-starting") }));
 		}
 		await registry.queuePendingMessage(meshAgentDir, "mesh-queued", { from: "mesh-parent", mode: "followUp", text: "wake up" });
 		await startMeshInstance("queued", "mesh-queued");

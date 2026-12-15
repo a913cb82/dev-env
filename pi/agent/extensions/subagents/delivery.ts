@@ -21,7 +21,7 @@ export interface DeliverMessageOptions {
 	signal?: AbortSignal;
 	/** Mesh retry window after the first connect fails (default 5000ms). */
 	meshWaitMs?: number;
-	/** Park on a queued/starting target when no direct channel is available. */
+	/** Park on a queued target when no direct channel is available. */
 	queueIfNotStarted?: boolean;
 	/** Treat a failed-node resolution back to the sender as a self target. */
 	forbidSelf?: boolean;
@@ -121,7 +121,10 @@ export async function deliverMessage(options: DeliverMessageOptions): Promise<De
 		if (channel) return { kind: "delivered", channel, record: target, failed, text };
 		const current = getCachedRecords(options.agentDir).find((record) => record.runId === target!.runId) ?? target;
 		if (!isTerminalStatus(current.status)) {
-			if (options.queueIfNotStarted && (current.status === "queued" || current.status === "starting")) {
+			// A queued run is handled under the launch lock above; a starting
+			// run has already drained its sidecar, so parking again would lose
+			// the message. Report it unreachable instead.
+			if (options.queueIfNotStarted && current.status === "queued") {
 				await queuePendingMessage(options.agentDir, current.runId, { from: options.fromRunId, mode, text });
 				return { kind: "queued", record: current, failed, text };
 			}
