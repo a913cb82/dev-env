@@ -2266,6 +2266,19 @@ function check(name, cond, extra) {
 	polled = await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.executionId !== finishedExec);
 	check("finished child resumes as a new execution", polled && polled.executionId !== finishedExec && polled.status === "completed", polled && `${polled.status} ${polled.executionId === finishedExec}`);
 
+	// A resumed execution never inherits a stale interrupt marker from an
+	// earlier aborted run; it would misread a later natural abort as a pause.
+	registry.markInterrupting(spawnAgentDir, rec1.runId);
+	const markerGate = newGateDir("resume-marker");
+	const markerRow = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
+	await withEnv({ FAKE_GATE_DIR: markerGate }, async () => {
+		await spawn.resumeSubagent(markerRow, "marker check", baseCtx());
+		await waitGate(markerGate, rec1.runId, 1);
+		check("resume clears a stale interrupt marker", !registry.isInterrupting(spawnAgentDir, rec1.runId));
+		releaseGate(markerGate, rec1.runId, 1);
+	});
+	await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.pid === undefined);
+
 	// A resumed run that dies before agent_start must still look like a fresh
 	// execution: previous delivery claims cannot hide its failure.
 	const resumeFailDir = path.join(sandbox, "resume-fail");

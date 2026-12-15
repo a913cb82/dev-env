@@ -783,6 +783,7 @@ export async function resumeSubagent(
 		}
 		clearRecordCancellation(context.agentDir, record.runId);
 		clearRecordClosedMarker(context.agentDir, record.runId);
+		clearInterrupting(context.agentDir, record.runId);
 		// A resume (manual or automatic after a reload) consumes the
 		// reload-interrupt intent: the new execution owns the run now.
 		clearReloadInterrupted(context.agentDir, record.runId);
@@ -1180,7 +1181,7 @@ async function runSubagentProcess(
 			const important = applyChildEvent(record, state, event);
 			if (event?.type === "message_end" && event?.message?.role === "assistant") {
 				turnCount++;
-			enforceTurnLimit();
+				enforceTurnLimit();
 			}
 			if (event.type === "agent_settled") {
 				const interrupting = isInterrupting(context.agentDir, record.runId);
