@@ -496,9 +496,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	/** Hold the event loop open while background children run (matters for print-mode parents). */
 	const refreshKeepAlive = () => {
 		if (!runtime || shuttingDown) return;
-		const pending = descendantsOf(getCachedRecords(getAgentDir()), runtime!.runId).some(
-			(record) => !isTerminalStatus(record.status),
-		);
+		let pending: boolean;
+		try {
+			pending = descendantsOf(getCachedRecords(getAgentDir()), runtime!.runId).some(
+				(record) => !isTerminalStatus(record.status),
+			);
+		} catch {
+			return;
+		}
 		if (pending && !keepAlive) {
 			keepAlive = setInterval(() => {}, 60000);
 		} else if (!pending && keepAlive) {
@@ -534,7 +539,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		const agentDir = getAgentDir();
 		const children = getCachedRecords(agentDir).filter((record) => record.parentRunId === runtime!.runId);
 		const pending = unpinged(children);
-		if (pending.length === 0) return;
+		if (pending.length === 0) {
+			refreshKeepAlive();
+			return;
+		}
 		const parts = pending.map((record) => formatPing(record));
 		const intro =
 			pending.length === 1
@@ -557,6 +565,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			);
 			rememberNotified(pending);
 			reapOwnedIfDrained(agentDir);
+			refreshKeepAlive();
 		} finally {
 			delivering = false;
 		}
@@ -696,6 +705,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		} catch {
 			// Rotation must never break session startup.
 		}
+		refreshKeepAlive();
 		scheduleDelivery();
 
 		// Socket mesh: this session is addressable tree-wide by its run id.

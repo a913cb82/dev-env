@@ -3144,6 +3144,26 @@ function check(name, cond, extra) {
 				quitLater?.status === "cancelled", quitLater?.status);
 			await extB.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
 		}
+		// A fresh session that inherits running descendants must hold the
+		// event loop open (print-mode parents exit when nothing else is pending).
+		{
+			const agentDir = rlUse("keepalive");
+			registry.saveRecord(agentDir, mk("ka-child", "ka-parent", { rootRunId: "ka-parent", status: "running_tool" }));
+			const ext = rlBoot();
+			const realSetInterval = global.setInterval;
+			let keepAliveCalls = 0;
+			global.setInterval = (fn, ms, ...args) => {
+				if (ms === 60000) keepAliveCalls++;
+				return realSetInterval(fn, ms, ...args);
+			};
+			try {
+				await ext.handlers.get("session_start")({}, rlStartCtx("ka-parent"));
+				check("session start keeps the event loop alive for existing runs", await until(() => keepAliveCalls > 0, 2000), String(keepAliveCalls));
+			} finally {
+				global.setInterval = realSetInterval;
+				await ext.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, { mode: "rpc" });
+			}
+		}
 		// Finished children are never marked; their results survive the reload.
 		{
 			const agentDir = rlUse("done");
