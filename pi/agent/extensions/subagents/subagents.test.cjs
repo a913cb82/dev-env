@@ -414,8 +414,27 @@ function check(name, cond, extra) {
 	registry.saveRecord(agentDir2, mk("child2", "root"));
 	registry.saveRecord(agentDir2, mk("grand", "child1"));
 	fs.writeFileSync(path.join(agentDir2, "subagents", "runs", "junk.json"), "not json{");
+	fs.writeFileSync(path.join(agentDir2, "subagents", "runs", "partial.json"), JSON.stringify({
+		version: 1, runId: "partial", parentRunId: "root", rootRunId: "root", sessionId: "partial",
+		name: "partial", task: "t", cwd: "/tmp", depth: 1, status: "completed", startedAt: now, updatedAt: now,
+	}));
 	const all = registry.readRecords(agentDir2);
 	check("malformed record skipped", all.length === 4, all.length);
+	check("partial record without model/usage skipped", !all.some((r) => r.runId === "partial"), all.map((r) => r.runId).join(","));
+	// Corrupt cycles must not hang tree walks.
+	const cycleDir = path.join(sandbox, "cycle-agent");
+	registry.saveRecord(cycleDir, mk("cy-root", "cy-a", { rootRunId: "cy-root", status: "failed" }));
+	registry.saveRecord(cycleDir, mk("cy-a", "cy-root", { rootRunId: "cy-root", status: "failed" }));
+	const cyc = registry.readRecords(cycleDir);
+	const cycDesc = registry.descendantsOf(cyc, "cy-root").map((r) => r.runId);
+	check("descendantsOf tolerates a parent cycle", JSON.stringify(cycDesc) === JSON.stringify(["cy-a"]), cycDesc.join(","));
+	check("relativeDepths tolerates a parent cycle", registry.relativeDepths(cyc, "cy-root").get("cy-a") === 0, JSON.stringify([...registry.relativeDepths(cyc, "cy-root")]));
+	const fwdCycleDir = path.join(sandbox, "fwd-cycle-agent");
+	registry.saveRecord(fwdCycleDir, mk("fy-a", "fy-b", { rootRunId: "fy-root", status: "failed" }));
+	registry.saveRecord(fwdCycleDir, mk("fy-b", "fy-a", { rootRunId: "fy-root", status: "failed" }));
+	const fwdCyc = registry.readRecords(fwdCycleDir);
+	const forward = registry.forwardTargetForFailed(fwdCyc, fwdCyc.find((r) => r.runId === "fy-a"));
+	check("failed forwarding tolerates a parent cycle", forward.failed.length === 2 && forward.runId === "fy-root", JSON.stringify({ runId: forward.runId, failed: forward.failed.map((r) => r.runId) }));
 	const desc = registry.descendantsOf(all, "root").map((r) => r.runId);
 	check("descendants order", JSON.stringify(desc) === JSON.stringify(["child1", "grand", "child2"]), desc.join(","));
 	const depths = registry.relativeDepths(all, "root");
@@ -2864,7 +2883,7 @@ function check(name, cond, extra) {
 	registry.saveRecord(spawnAgentDir, {
 		version: 1, runId: "linger-grand", parentRunId: lingerParent.runId, rootRunId: "parent",
 		sessionId: "linger-grand", name: "linger-grand", task: "grand", cwd: spawnDir,
-		model: "fake/parent", depth: 2, maxDepth: 2, status: "thinking", activity: "thinking",
+		model: "fake/parent", thinking: "off", depth: 2, maxDepth: 2, status: "thinking", activity: "thinking",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
 		startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
 	});

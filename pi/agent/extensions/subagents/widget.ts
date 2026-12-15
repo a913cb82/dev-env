@@ -133,9 +133,11 @@ export class SubagentStatusWidget implements Component {
 		// names break ties.
 		const familyRoot = (record) => {
 			let node = record;
+			const seen = new Set([node.runId]);
 			for (;;) {
 				const parent = byId.get(node.parentRunId);
-				if (!parent || parent.runId === this.currentRunId) return node.runId;
+				if (!parent || parent.runId === this.currentRunId || seen.has(parent.runId)) return node.runId;
+				seen.add(parent.runId);
 				node = parent;
 			}
 		};
@@ -169,10 +171,12 @@ export class SubagentStatusWidget implements Component {
 		const prefixFor = (record: AgentRecord): string => {
 			if (isRoot(record)) return "";
 			const ancestors: AgentRecord[] = [];
+			const seen = new Set<string>([record.runId]);
 			let id = record.parentRunId;
-			while (id && id !== this.currentRunId) {
+			while (id && id !== this.currentRunId && !seen.has(id)) {
 				const parent = byId.get(id);
 				if (!parent) break;
+				seen.add(id);
 				ancestors.unshift(parent);
 				id = parent.parentRunId;
 			}

@@ -848,10 +848,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// Roots keep no record, so a walk alone never reaches a root sender:
 		// the tree root stands above every node in it.
 		if (target.rootRunId === senderRunId) return true;
+		const byId = new Map(records.map((record) => [record.runId, record]));
+		const visited = new Set<string>();
 		let id: string | undefined = target.parentRunId;
-		while (id) {
+		while (id && !visited.has(id)) {
 			if (id === senderRunId) return true;
-			id = records.find((candidate) => candidate.runId === id)?.parentRunId;
+			visited.add(id);
+			id = byId.get(id)?.parentRunId;
 		}
 		return false;
 	};

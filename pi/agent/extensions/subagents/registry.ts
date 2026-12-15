@@ -462,6 +462,14 @@ export async function withRecordLock<T>(agentDir: string, runId: string, operati
 	}
 }
 
+function isUsageSummary(value: unknown): value is AgentRecord["usage"] {
+	if (!value || typeof value !== "object") return false;
+	const usage = value as Record<string, unknown>;
+	return ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"].every(
+		(field) => typeof usage[field] === "number" && Number.isFinite(usage[field] as number) && (usage[field] as number) >= 0,
+	);
+}
+
 function isRecord(value: unknown): value is AgentRecord {
 	if (!value || typeof value !== "object") return false;
 	const item = value as Partial<AgentRecord>;
@@ -474,8 +482,12 @@ function isRecord(value: unknown): value is AgentRecord {
 		typeof item.name === "string" &&
 		typeof item.task === "string" &&
 		typeof item.cwd === "string" &&
+		typeof item.model === "string" &&
+		typeof item.thinking === "string" &&
 		typeof item.depth === "number" &&
+		typeof item.maxDepth === "number" &&
 		typeof item.status === "string" &&
+		isUsageSummary(item.usage) &&
 		typeof item.startedAt === "string" &&
 		typeof item.updatedAt === "string"
 	);
@@ -914,8 +926,11 @@ export function descendantsOf(records: readonly AgentRecord[], parentRunId: stri
 		list.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 	}
 	const result: AgentRecord[] = [];
+	const visited = new Set<string>([parentRunId]);
 	const visit = (parent: string) => {
 		for (const child of children.get(parent) ?? []) {
+			if (visited.has(child.runId)) continue;
+			visited.add(child.runId);
 			result.push(child);
 			visit(child.runId);
 		}
@@ -954,13 +969,15 @@ export interface ForwardTarget {
 export function forwardTargetForFailed(records: readonly AgentRecord[], record: AgentRecord): ForwardTarget {
 	const byId = new Map(records.map((item) => [item.runId, item]));
 	const failed: AgentRecord[] = [];
+	const visited = new Set<string>();
 	let current: AgentRecord | undefined = record;
-	while (current && current.status === "failed") {
+	while (current && current.status === "failed" && !visited.has(current.runId)) {
+		visited.add(current.runId);
 		failed.push(current);
 		if (current.parentRunId === current.rootRunId) return { runId: current.rootRunId, failed };
 		current = byId.get(current.parentRunId);
 	}
-	if (current) return { runId: current.runId, record: current, failed };
+	if (current && current.status !== "failed") return { runId: current.runId, record: current, failed };
 	return { runId: record.rootRunId, failed };
 }
 
@@ -1139,8 +1156,11 @@ export function relativeDepths(records: readonly AgentRecord[], parentRunId: str
 		list.push(record);
 		byParent.set(record.parentRunId, list);
 	}
+	const visited = new Set<string>([parentRunId]);
 	const visit = (parent: string, depth: number) => {
 		for (const child of byParent.get(parent) ?? []) {
+			if (visited.has(child.runId)) continue;
+			visited.add(child.runId);
 			depths.set(child.runId, depth);
 			visit(child.runId, depth + 1);
 		}
