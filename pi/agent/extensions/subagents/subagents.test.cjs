@@ -788,6 +788,12 @@ function check(name, cond, extra) {
 			: r);
 		const mixedFlush = cost.computeFlush(mixed, "cost-parent", floor2);
 		check("mixed dip clamps negatives and advances floor", mixedFlush !== undefined && mixedFlush.usage.input === 10 && mixedFlush.usage.cost.total === 0 && cost.computeFlush(mixed, "cost-parent", floor2) === undefined);
+		check("mixed dip does not lower the cost floor", mixedFlush && Math.abs(mixedFlush.receipt["cost-child"].cost - 0.011) < 1e-12, JSON.stringify(mixedFlush && mixedFlush.receipt["cost-child"]));
+		const recovered = mixed.map((r) => r.runId === "cost-child"
+			? { ...r, usage: { ...r.usage, input: 30, totalTokens: 35, cost: 0.0015 } }
+			: r);
+		const recoveredFlush = cost.computeFlush(recovered, "cost-parent", floor2);
+		check("recovered cost after a mixed dip reports only the excess", recoveredFlush !== undefined && recoveredFlush.usage.input === 10 && Math.abs(recoveredFlush.usage.cost.total - 0.0005) < 1e-12, JSON.stringify(recoveredFlush && recoveredFlush.usage));
 
 		// Hook: flush rides tool results; reload/fork restore the floor.
 		const prevCostAgentDir = process.env.PI_CODING_AGENT_DIR;

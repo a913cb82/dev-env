@@ -146,8 +146,20 @@ export function computeFlush(
 		aggregate.totalTokens += Math.max(0, delta.totalTokens);
 		aggregate.cost += Math.max(0, delta.cost);
 		if (!receipt) receipt = {};
-		receipt[record.runId] = { ...total };
-		floor.set(record.runId, { ...total });
+		// A glitch may lower one field while another grows; the meter never
+		// subtracts, so the floor advances per field and cannot fall back.
+		const advanced = prev
+			? {
+				input: Math.max(prev.input, total.input),
+				output: Math.max(prev.output, total.output),
+				cacheRead: Math.max(prev.cacheRead, total.cacheRead),
+				cacheWrite: Math.max(prev.cacheWrite, total.cacheWrite),
+				totalTokens: Math.max(prev.totalTokens, total.totalTokens),
+				cost: Math.max(prev.cost, total.cost),
+			}
+			: { ...total };
+		receipt[record.runId] = advanced;
+		floor.set(record.runId, { ...advanced });
 	}
 	if (!aggregate || !receipt) return undefined;
 	return { usage: toPiUsage(aggregate), receipt };
