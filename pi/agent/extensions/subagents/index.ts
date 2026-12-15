@@ -162,9 +162,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	let activeSignal: AbortSignal | undefined;
 	/** Abort this session's own turn. Armed per turn; mesh interrupts call it. */
 	let abortOwn: (() => void) | undefined;
-	/** Mesh interrupt texts waiting for this run's aborted settle to start the
-	 * next turn. One marker/abort covers the whole batch. */
-	const pendingMeshInterrupts: Array<{ from: string; text: string }> = [];
+	/** Inbound mesh texts held while this run is aborting for an interrupt.
+	 * Real pi drops queued steer/follow-up text when the abort lands, so every
+	 * arrival waits for the aborted settle and then injects in arrival order.
+	 * Interrupts themselves are stored as steer (the fresh turn). */
+	const pendingMeshAfterAbort: Array<{ from: string; mode: SubagentMessageMode; text: string }> = [];
 	let ownInterruptPending = false;
 	/** Subagent sessions hold inbound mesh text until their first agent_start:
 	 * injecting during session_start would start a turn before the parent's
@@ -315,7 +317,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (ownInterruptPending) {
-				pendingMeshInterrupts.push({ from, text });
+				pendingMeshAfterAbort.push({ from, mode: "steer", text });
 				return;
 			}
 			try {
@@ -326,27 +328,31 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				await injectMeshNow(from, "steer", text);
 				return;
 			}
-			pendingMeshInterrupts.push({ from, text });
+			pendingMeshAfterAbort.push({ from, mode: "steer", text });
 			ownInterruptPending = true;
 			try {
 				abortOwn();
 			} catch {
-				pendingMeshInterrupts.pop();
+				pendingMeshAfterAbort.pop();
 				ownInterruptPending = false;
 				try { clearInterrupting(getAgentDir(), runtime.runId); } catch { /* best effort */ }
 				await injectMeshNow(from, "steer", text);
 			}
 			return;
 		}
+		if (ownInterruptPending) {
+			pendingMeshAfterAbort.push({ from, mode, text });
+			return;
+		}
 		await injectMeshNow(from, mode, text);
 	};
-	const deliverPendingInterrupts = async () => {
-		if (pendingMeshInterrupts.length === 0) return;
-		const pending = pendingMeshInterrupts.splice(0);
+	const deliverPendingAfterAbort = async () => {
+		if (pendingMeshAfterAbort.length === 0) return;
+		const pending = pendingMeshAfterAbort.splice(0);
 		ownInterruptPending = false;
 		for (const item of pending) {
 			if (shuttingDown) break;
-			await injectMeshNow(item.from, "steer", item.text);
+			await injectMeshNow(item.from, item.mode, item.text);
 		}
 	};
 	// Recently seen inbound mesh envelope ids. The sender retries after any
@@ -554,7 +560,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		agentActive = false;
 		if (activeSignal?.aborted) deliveryPaused = true;
 		if (!deliveryPaused) scheduleDelivery(0);
-		void deliverPendingInterrupts();
+		void deliverPendingAfterAbort();
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		restoreReceipts(ctx.sessionManager.getBranch());
@@ -612,6 +618,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		const rootRunId = process.env.PI_SUBAGENT_ROOT_ID || runId;
 		hasRunStarted = false;
 		pendingStartMesh.length = 0;
+		pendingMeshAfterAbort.length = 0;
+		ownInterruptPending = false;
 		try { clearInterrupting(getAgentDir(), runId); } catch { /* best effort */ }
 		restoreReceipts(ctx.sessionManager.getBranch?.() ?? [], runId);
 		restoreCostFloor(costFloor, ctx.sessionManager);

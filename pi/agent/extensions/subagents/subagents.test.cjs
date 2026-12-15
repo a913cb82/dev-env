@@ -1343,10 +1343,21 @@ function check(name, cond, extra) {
 		check("busy interrupt marks the aborted run", await until(() => registry.isInterrupting?.(meshAgentDir, "park-me") === true), "marker");
 		check("busy interrupt audits before abort", await until(() => registry.readAgentMessages(meshAgentDir, "park-me").some((m) => m.text === "stop now")), "audit");
 		check("busy interrupt holds text until the aborted run settles", !parkSends.slice(intBusyBase).some((s) => String(s.message.content).includes("stop now")), JSON.stringify(parkSends.slice(intBusyBase).map((s) => s.message.content)));
+		// Real pi drops queued text when the abort lands, so any other mesh
+		// message arriving mid-interrupt must also wait for the aborted settle.
+		await sendParkFrame(`${JSON.stringify({ v: 1, type: "steer", from: "park-sender", to: "park-me", id: "int-during-steer", seq: 4, payload: { text: "steer during abort" } })}\n`);
+		await sendParkFrame(`${JSON.stringify({ v: 1, type: "followUp", from: "park-sender", to: "park-me", id: "int-during-follow", seq: 5, payload: { text: "follow during abort" } })}\n`);
+		await tick(); await tick();
+		check("messages during an interrupt wait for the aborted settle", !parkSends.slice(intBusyBase).some((s) => String(s.message.content).includes("during abort")), JSON.stringify(parkSends.slice(intBusyBase).map((s) => s.message.content)));
 		parkIdle = true;
 		parkSends.length = intBusyBase;
 		parkHandlers.get("agent_settled")({});
 		check("aborted settle injects the interrupt text as a new turn", await until(() => parkSends.some((s) => String(s.message.content).includes("stop now") && s.options && s.options.triggerTurn === true && s.options.deliverAs === "steer")), JSON.stringify(parkSends.map((s) => s.options)));
+		check("aborted settle injects messages held during the interrupt", await until(() => parkSends.some((s) => String(s.message.content).includes("steer during abort") && s.options?.deliverAs === "steer")
+			&& parkSends.some((s) => String(s.message.content).includes("follow during abort") && s.options?.deliverAs === "followUp")), JSON.stringify(parkSends.map((s) => [s.message.content, s.options])));
+		const abortOrder = parkSends.map((s) => String(s.message.content));
+		check("held messages keep arrival order after the interrupt", abortOrder.findIndex((t) => t.includes("stop now")) < abortOrder.findIndex((t) => t.includes("steer during abort"))
+			&& abortOrder.findIndex((t) => t.includes("steer during abort")) < abortOrder.findIndex((t) => t.includes("follow during abort")), JSON.stringify(abortOrder));
 		if (typeof registry.clearInterrupting === "function") registry.clearInterrupting(meshAgentDir, "park-me");
 		const intIdleBase = parkSends.length;
 		await sendParkFrame(intFrame("int-probe-2", "start now"));
