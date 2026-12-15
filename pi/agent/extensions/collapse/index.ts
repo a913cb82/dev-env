@@ -494,7 +494,7 @@ export default function (pi: ExtensionAPI) {
         clearInterval(ownBreatheTimer);
         delete g[BREATHE_SLOT];
       }
-      cancelScheduledWrappingPass();
+      cancelScheduledWrappingPass(pi);
     } catch {
       // Host without globals: nothing to clear.
     }

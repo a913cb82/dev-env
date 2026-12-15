@@ -7089,6 +7089,29 @@ function clickFirstRow(comp) {
     }
   }
 
+  // 123. An older activation's shutdown must not cancel the wrapping pass
+  // scheduled by a newer activation sharing the module instance.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piA = createMockPi();
+    factory(piA);
+    const piB = createMockPi();
+    factory(piB);
+    try {
+      const before = mod.wrapStatus();
+      mod.scheduleWrappingPass(piB);
+      piA.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      check("older shutdown leaves the newer scheduled pass alive",
+        mod.wrapStatus() !== before,
+        JSON.stringify({ before, after: mod.wrapStatus() }));
+    } finally {
+      piB.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

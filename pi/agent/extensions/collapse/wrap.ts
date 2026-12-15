@@ -99,7 +99,10 @@ export function resetWrapState(): void {
 /** Cancel a pending post-capture pass (shutdown / session switch). The
  *  callback also checks a generation token, so an immediate that already
  *  queued cannot call into a dead activation's pi. */
-export function cancelScheduledWrappingPass(): void {
+export function cancelScheduledWrappingPass(owner?: ExtensionAPI): void {
+  // A newer activation may have replaced the pending pass. Shutting down an
+  // older activation must leave the newer pass alone (caller passes its pi).
+  if (owner !== undefined && scheduledPass !== undefined && scheduledPass.pi !== owner) return;
   wrapGeneration++;
   try {
     if (scheduledHandle !== undefined && typeof clearImmediate === "function") {
