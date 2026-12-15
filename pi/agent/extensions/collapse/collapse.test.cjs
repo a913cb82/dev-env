@@ -4782,6 +4782,31 @@ function clickFirstRow(comp) {
     traceLib.traceSync(r, { command: "x" }, { isPartial: true }, 1, { content: [{ type: "text", text: "abd" }] }) === true);
   check("identical result content is not a change",
     traceLib.traceSync(r, { command: "x" }, { isPartial: true }, 1, { content: [{ type: "text", text: "abd" }] }) === false);
+  // Per-part boundaries, details and non-text parts all affect the row.
+  const parts = traceLib.traceUpsert("bash", "sig-parts", { name: "bash" });
+  traceLib.traceSync(parts, { command: "x" }, { isPartial: true }, 1, {
+    content: [{ type: "text", text: "aa" }, { type: "text", text: "bb" }],
+  });
+  check("same-total middle result part change is detected",
+    traceLib.traceSync(parts, { command: "x" }, { isPartial: true }, 1, {
+      content: [{ type: "text", text: "aa" }, { type: "text", text: "cc" }],
+    }) === true);
+  const details = traceLib.traceUpsert("bash", "sig-details", { name: "bash" });
+  traceLib.traceSync(details, { command: "x" }, { isPartial: true }, 1, {
+    content: [{ type: "text", text: "same" }], details: { diff: "a" },
+  });
+  check("result details change is detected",
+    traceLib.traceSync(details, { command: "x" }, { isPartial: true }, 1, {
+      content: [{ type: "text", text: "same" }], details: { diff: "b" },
+    }) === true);
+  const image = traceLib.traceUpsert("bash", "sig-image", { name: "bash" });
+  traceLib.traceSync(image, { command: "x" }, { isPartial: true }, 1, {
+    content: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+  });
+  check("same-length image result change is detected",
+    traceLib.traceSync(image, { command: "x" }, { isPartial: true }, 1, {
+      content: [{ type: "image", mimeType: "image/png", data: "BBBB" }],
+    }) === true);
 }
 
 // ---------------------------------------------------------------------------
@@ -5017,6 +5042,32 @@ function clickFirstRow(comp) {
   traceLib.noteHistoryTimings(new Map([["dur-replay-live", { startedAt: T0, endedAt: T0 + 5000 }]]));
   traceLib.traceSync(live, { command: "sleep 5" }, { executionStarted: true, isPartial: false, state: { endedAt: T0 + 9000 } });
   check("live Pi end beats history", live.endedAt === T0 + 9000, String(live.endedAt));
+  // Without a history window the replay artifact must still clear instead of
+  // staying marked as an exact Pi stamp.
+  const noHist = traceLib.traceUpsert("bash", "dur-replay-nohist", { name: "bash" });
+  traceLib.traceSync(noHist, { command: "sleep 5" }, {
+    executionStarted: true, isPartial: false, state: { endedAt: R_SWITCH },
+  });
+  traceLib.traceSync(noHist, { command: "sleep 5" }, { executionStarted: false, isPartial: false });
+  check("poisoned Pi end clears without history",
+    noHist.endedAt !== R_SWITCH && noHist.endedAtSrc !== "pi",
+    JSON.stringify({ endedAt: noHist.endedAt, src: noHist.endedAtSrc }));
+  const histDrop = traceLib.traceUpsert("bash", "dur-replay-drop", { name: "bash" });
+  traceLib.traceSync(histDrop, { command: "sleep 5" }, { executionStarted: false, isPartial: false });
+  histDrop.endedAt = R_SWITCH;
+  histDrop.endedAtSrc = "pi";
+  traceLib.noteHistoryTimings(new Map());
+  check("noteHistoryTimings drops a poisoned Pi end without a window",
+    histDrop.endedAt === undefined && histDrop.endedAtSrc === undefined,
+    JSON.stringify({ endedAt: histDrop.endedAt, src: histDrop.endedAtSrc }));
+  const histFix = traceLib.traceUpsert("bash", "dur-replay-fix", { name: "bash" });
+  traceLib.traceSync(histFix, { command: "sleep 5" }, { executionStarted: false, isPartial: false });
+  histFix.endedAt = R_SWITCH;
+  histFix.endedAtSrc = "pi";
+  traceLib.noteHistoryTimings(new Map([["dur-replay-fix", { startedAt: T0, endedAt: T0 + 5000 }]]));
+  check("noteHistoryTimings heals a poisoned Pi end",
+    histFix.endedAt === T0 + 5000 && histFix.endedAtSrc === "history",
+    JSON.stringify({ endedAt: histFix.endedAt, src: histFix.endedAtSrc }));
 }
 
 // ---------------------------------------------------------------------------
@@ -7450,6 +7501,21 @@ function clickFirstRow(comp) {
     } finally {
       resetTrace();
     }
+  }
+
+  // 129. pruneTrace must not drop a recovered timing window for a kept
+  // branch tool that has not mounted yet.
+  {
+    const traceLib = await loadTrace("js");
+    traceLib.resetTraceState();
+    const T0 = 1700000000000;
+    traceLib.noteHistoryTimings(new Map([["future-untraced", { startedAt: T0, endedAt: T0 + 1000 }]]));
+    traceLib.pruneTrace(new Set(["future-untraced"]));
+    check("prune keeps history timing for an unmounted kept tool",
+      traceLib.timingStatus().includes("history=1 windows"), traceLib.timingStatus());
+    traceLib.pruneTrace(new Set());
+    check("prune drops history timing outside keepIds",
+      traceLib.timingStatus().includes("history=0 windows"), traceLib.timingStatus());
   }
 
   cleanupTestGlobals();

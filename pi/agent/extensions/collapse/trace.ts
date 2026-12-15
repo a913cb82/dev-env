@@ -120,9 +120,15 @@ export function noteHistoryTimings(timings: Map<string, { startedAt?: number; en
   const touched = new Set<number>();
   for (const entry of traceEntries.values()) {
     const hist = historyTimings.get(entry.id);
-    if (!hist) continue;
     let changed = false;
-    if (entry.startedAt === undefined || entry.startedAtSrc === "fallback" || entry.startedAtSrc === undefined) {
+    // A Pi end from a replayed component is an artifact, not an exact stamp:
+    // drop it even when no history window exists to replace it.
+    if (entry.endedAtSrc === "pi" && !entry.executionStarted) {
+      entry.endedAt = undefined;
+      entry.endedAtSrc = undefined;
+      changed = true;
+    }
+    if (hist && (entry.startedAt === undefined || entry.startedAtSrc === "fallback" || entry.startedAtSrc === undefined)) {
       if (typeof hist.startedAt === "number" &&
         (entry.startedAt !== hist.startedAt || entry.startedAtSrc !== "history")) {
         entry.startedAt = hist.startedAt;
@@ -130,7 +136,7 @@ export function noteHistoryTimings(timings: Map<string, { startedAt?: number; en
         changed = true;
       }
     }
-    if (entry.endedAt === undefined || entry.endedAtSrc === "fallback" || entry.endedAtSrc === undefined) {
+    if (hist && (entry.endedAt === undefined || entry.endedAtSrc === "fallback" || entry.endedAtSrc === undefined)) {
       if (typeof hist.endedAt === "number" &&
         (entry.endedAt !== hist.endedAt || entry.endedAtSrc !== "history")) {
         entry.endedAt = hist.endedAt;
@@ -600,7 +606,7 @@ export function pruneTrace(keepIds: ReadonlySet<string>): number {
   for (const runId of [...runRevisions.keys()]) if (!runs.has(runId)) runRevisions.delete(runId);
   for (const runId of [...runSummaryCache.keys()]) if (!runs.has(runId)) runSummaryCache.delete(runId);
   for (const id of [...plannedRunById.keys()]) if (!traceEntries.has(id)) plannedRunById.delete(id);
-  for (const id of [...historyTimings.keys()]) if (!traceEntries.has(id)) historyTimings.delete(id);
+  for (const id of [...historyTimings.keys()]) if (!keepIds.has(id)) historyTimings.delete(id);
   // The join pointer may name a run that just died; the next live tool must
   // start a fresh block rather than join an empty one.
   if (!runs.has(traceRunId)) traceRunId = allocRunId();
@@ -763,12 +769,12 @@ function argsSignature(args: any, exact = false): string {
  *  same character count. Head/tail + length is enough for a truncated row. */
 function resultSignature(result: any): string {
   try {
+    if (!result || typeof result !== "object") {
+      return `v${boundedSignature(result, 0, { nodes: 0 })}`;
+    }
     const content = (result as { content?: unknown })?.content;
     if (!Array.isArray(content)) {
-      const text = typeof (result as { text?: unknown })?.text === "string"
-        ? (result as { text: string }).text
-        : "";
-      return `r${text.length}\0${text.slice(0, SIGNATURE_CHARS)}\0${text.slice(-SIGNATURE_CHARS)}`;
+      return `r${boundedSignature(result, 0, { nodes: 0 })}`;
     }
     let total = 0;
     let head = "";
@@ -789,8 +795,23 @@ function resultSignature(result: any): string {
           : (tail + text).slice(-SIGNATURE_CHARS * 2);
       }
     }
+    // Part boundaries, non-text parts (images) and details (edit diffs,
+    // truncation metadata) are all row-visible state. Sample the ends for
+    // pathological part counts; boundedSignature never walks huge strings.
+    const sample = 16;
+    const parts: string[] = [];
+    if (content.length <= sample * 2) {
+      for (const part of content) parts.push(boundedSignature(part, 0, { nodes: 0 }));
+    } else {
+      for (let i = 0; i < sample; i++) parts.push(boundedSignature(content[i], 0, { nodes: 0 }));
+      parts.push(`…${content.length - sample * 2}`);
+      for (let i = content.length - sample; i < content.length; i++) {
+        parts.push(boundedSignature(content[i], 0, { nodes: 0 }));
+      }
+    }
+    const details = boundedSignature((result as { details?: unknown }).details, 0, { nodes: 0 });
     const error = (result as { isError?: unknown })?.isError ? 1 : 0;
-    return `c${content.length}\0${total}\0${head}\0${tail}\0${error}`;
+    return `c${content.length}\0${total}\0${head}\0${tail}\0${error}\0p${parts.join(",")}\0d${details}`;
   } catch {
     return "?";
   }
@@ -903,6 +924,13 @@ export function traceSync(
   // otherwise Pi values are replay artifacts ranked below history, and a
   // poisoned pi source heals to history on the next hidden render.
   const piLive = !!flags.executionStarted;
+  if (entry.endedAtSrc === "pi" && !piLive) {
+    // Drop the replay artifact before applying history/fallback; otherwise a
+    // missing history window leaves the poisoned timestamp marked exact.
+    entry.endedAt = undefined;
+    entry.endedAtSrc = undefined;
+    changed = true;
+  }
   if (entry.endedAt === undefined || entry.endedAtSrc !== "pi" || !piLive) {
     if (piLive && typeof piState?.endedAt === "number" &&
       (piState.endedAt !== entry.endedAt || entry.endedAtSrc !== "pi")) {
