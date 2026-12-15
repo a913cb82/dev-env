@@ -306,6 +306,27 @@ function check(name, cond, extra) {
     check("circular args do not throw", typeof logic.fallbackArgsText(circular, true) === "string");
     const hugeArray = logic.fallbackArgsText({ list: Array.from({ length: 10000 }, (_, i) => i) }, false, 80);
     check("collapsed args bound a huge array", hugeArray.length <= 80, String(hugeArray.length));
+    // The fallback pretty serializer and the generic-row compact serializer
+    // must agree on cycles, array holes and key truncation.
+    const selfJson = { toJSON() { return selfJson; } };
+    const selfRow = logic.genericToolRow({ payload: selfJson });
+    const selfExpanded = logic.fallbackArgsText({ payload: selfJson }, true);
+    check("bounded serializers agree on self-returning toJSON",
+      selfRow.pairs[0]?.value === '"[Circular]"' && selfExpanded.includes('"[Circular]"'),
+      JSON.stringify({ row: selfRow.pairs[0]?.value, expanded: selfExpanded }));
+    const holeArgs = { list: [1, undefined, 2] };
+    const holeRow = logic.genericToolRow(holeArgs);
+    const holeExpanded = logic.fallbackArgsText(holeArgs, true);
+    check("bounded serializers agree on undefined array entries",
+      holeRow.pairs[0]?.value.includes("null") && holeExpanded.includes("null"),
+      JSON.stringify({ row: holeRow.pairs[0]?.value, expanded: holeExpanded }));
+    const longKey = "k".repeat(100);
+    const keyRow = logic.genericToolRow({ payload: { [longKey]: 1 } });
+    const keyExpanded = logic.fallbackArgsText({ payload: { [longKey]: 1 } }, true);
+    check("bounded serializers truncate long keys alike",
+      !keyRow.pairs[0]?.value.includes(longKey) && !keyExpanded.includes(longKey) &&
+        keyRow.pairs[0]?.value.includes("k".repeat(64)) && keyExpanded.includes("k".repeat(64)),
+      JSON.stringify({ row: keyRow.pairs[0]?.value, expanded: keyExpanded }));
   }
   {
     const ten = Array.from({ length: 25 }, (_, i) => `line ${i}`).join("\n");
@@ -591,6 +612,12 @@ function check(name, cond, extra) {
     });
     check("a throwing context accessor falls back to getBranch",
       throwing[0]?.id === "old", JSON.stringify(throwing));
+    const hostileGetter = logic.sessionContextEntries({
+      get buildContextEntries() { throw new Error("hostile getter"); },
+      getBranch: () => branch,
+    });
+    check("a throwing accessor getter falls back to getBranch",
+      hostileGetter[0]?.id === "old", JSON.stringify(hostileGetter));
     check("context entries tolerate no source", logic.sessionContextEntries(undefined).length === 0, "");
   }
 

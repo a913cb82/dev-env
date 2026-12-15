@@ -117,10 +117,17 @@ export function sessionContextEntries(source: unknown): any[] {
   // Try each in turn: an old mock may lack the context method, and a Pi
   // upgrade that makes it throw must not take the collapse view down with
   // it. An empty array is still a real answer and stops the fallback.
-  for (const read of [sm.buildContextEntries, sm.getBranch, sm.getEntries]) {
+  for (const key of ["buildContextEntries", "getBranch", "getEntries"] as const) {
+    let read: unknown;
+    try {
+      read = (sm as Record<string, unknown>)[key];
+    } catch {
+      // A hostile accessor getter must fail open like a throwing call.
+      continue;
+    }
     if (typeof read !== "function") continue;
     try {
-      const list = read.call(sm);
+      const list = (read as () => unknown).call(sm);
       if (Array.isArray(list)) return list;
     } catch {
       // Try the next accessor.
@@ -462,17 +469,17 @@ function boundedJson(value: unknown, pretty: boolean): string {
     if (kind === "boolean") return emit(String(current));
     if (kind !== "object") return undefined;
     const object = current as Record<string, unknown>;
-    if (typeof (object as { toJSON?: unknown }).toJSON === "function") {
-      try {
-        return serialize((object as { toJSON: () => unknown }).toJSON(), depth + 1);
-      } catch {
-        return undefined;
-      }
-    }
     if (active.has(object)) return emit('"[Circular]"');
     if (depth > 12) return emit('"…"');
     active.add(object);
     try {
+      if (typeof (object as { toJSON?: unknown }).toJSON === "function") {
+        try {
+          return serialize((object as { toJSON: () => unknown }).toJSON(), depth + 1);
+        } catch {
+          return undefined;
+        }
+      }
       if (Array.isArray(object)) {
         const empty = object.length === 0;
         let out = emit(empty ? "[]" : "[");
@@ -485,8 +492,18 @@ function boundedJson(value: unknown, pretty: boolean): string {
             omitted = true;
             break;
           }
-          const child = serialize(object[i], depth + 1);
-          if (child === undefined) continue;
+          let child = serialize(object[i], depth + 1);
+          if (child === undefined) {
+            if (remaining <= 0) {
+              omitted = true;
+              break;
+            }
+            child = emit("null");
+            if (child === "") {
+              omitted = true;
+              break;
+            }
+          }
           if (!first) out += emit(pretty ? ",\n" : ",");
           else if (pretty) out += emit("\n");
           if (pretty) out += emit(indent(depth + 1));
@@ -516,8 +533,9 @@ function boundedJson(value: unknown, pretty: boolean): string {
         if (child === undefined) continue;
         if (!first) out += emit(pretty ? ",\n" : ",");
         else if (pretty) out += emit("\n");
-        if (pretty) out += emit(`${indent(depth + 1)}${JSON.stringify(key)}: `);
-        else out += emit(`${JSON.stringify(key)}:`);
+        const keyJson = JSON.stringify(key.slice(0, 64));
+        if (pretty) out += emit(`${indent(depth + 1)}${keyJson}: `);
+        else out += emit(`${keyJson}:`);
         out += child;
         first = false;
       }
