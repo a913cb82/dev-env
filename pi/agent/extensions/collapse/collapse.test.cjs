@@ -1812,10 +1812,18 @@ function clickFirstRow(comp) {
       getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }),
     };
     (mod.default ?? mod)(piL);
-    const ui = { setWidget: () => {}, setHiddenThinkingLabel: () => { throw new Error("global setter must not be called"); } };
-    // reconcile with no TUI handle captured: silent no-op
-    await handlers.get("message_end")[0]({ message: { role: "assistant", content: [] } }, { hasUI: true, ui });
-    check("no handle no crash", true, "");
+    let noHandleLabelCalls = 0;
+    const ui = { setWidget: () => {}, setHiddenThinkingLabel: () => { noHandleLabelCalls++; } };
+    // reconcile with no TUI handle captured: contained no-op, no global setter
+    let noHandleError = null;
+    try {
+      await handlers.get("message_end")[0]({ message: { role: "assistant", content: [] } }, { hasUI: true, ui });
+    } catch (error) {
+      noHandleError = error;
+    }
+    check("no handle message_end is a contained no-op",
+      noHandleError === null && noHandleLabelCalls === 0,
+      JSON.stringify({ error: String(noHandleError), calls: noHandleLabelCalls }));
     const plain = {
       lastMessage: { role: "assistant", content: [{ type: "text", text: "visible" }] },
       hiddenThinkingLabel: "Thinking...",
@@ -7604,6 +7612,41 @@ function clickFirstRow(comp) {
     } finally {
       piS.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
     }
+  }
+
+  // 132. Settings/style helpers fail open on throwing accessors and partial
+  // themes instead of aborting a render or losing available styling.
+  {
+    const columns = preserveColumns();
+    const settingsMod = await jiti.import(path.join(HERE, "settings.ts"));
+    try {
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        get() { throw new Error("columns unavailable"); },
+      });
+      check("throwing columns accessor fails open",
+        settingsMod.currentColumns() === undefined, String(settingsMod.currentColumns()));
+    } finally {
+      columns.restore();
+    }
+    const lineMod = await jiti.import(path.join(HERE, "line.ts"));
+    const italicOnly = { italic: (text) => `<i>${text}</i>` };
+    check("quietText still italicizes when fg is missing",
+      lineMod.quietText(italicOnly, "note") === "<i>note</i>",
+      lineMod.quietText(italicOnly, "note"));
+    const throwingFg = {
+      fg: () => { throw new Error("fg down"); },
+      italic: (text) => `<i>${text}</i>`,
+    };
+    check("quietText italicizes when fg throws",
+      lineMod.quietText(throwingFg, "note") === "<i>note</i>",
+      lineMod.quietText(throwingFg, "note"));
+    check("dimText degrades to plain text when fg throws",
+      lineMod.dimText(throwingFg, "note") === "note",
+      lineMod.dimText(throwingFg, "note"));
+    check("quietText prefers fg when present",
+      lineMod.quietText(theme, "note") === "<i><thinkingText>note</></i>",
+      lineMod.quietText(theme, "note"));
   }
 
   cleanupTestGlobals();

@@ -20,19 +20,11 @@ export function italicText(theme: any, text: string): string {
 }
 
 export function quietText(theme: any, text: string): string {
-  try {
-    return italicText(theme, theme?.fg("thinkingText", text));
-  } catch {
-    return text;
-  }
+  return italicText(theme, safeFg(theme, "thinkingText", text));
 }
 
 export function dimText(theme: any, text: string): string {
-  try {
-    return theme?.fg("dim", text) ?? text;
-  } catch {
-    return text;
-  }
+  return safeFg(theme, "dim", text);
 }
 
 function safeFg(theme: any, token: string, text: string): string {

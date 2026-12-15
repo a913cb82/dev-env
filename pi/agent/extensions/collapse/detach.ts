@@ -17,7 +17,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { MarkdownSlot } from "./line.js";
-import { extractThinkingRuns, extractThinkingText, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, isVisibleTextBlock, sessionContextEntries, thinkingPreview } from "./logic.js";
+import { extractThinkingRuns, extractThinkingText, hasProseAfterThinking, hasProseBeforeThinking, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, sessionContextEntries, thinkingPreview } from "./logic.js";
 import { isDetachEnabled, isHiddenThinking } from "./settings.js";
 import { clearPartialDetachedRow, findStreamingRow, hasVisibleProse, isCollapseManagedLabel, isThinkingRow, restoreThinkingLabel, setPartialDetachedRow, setRowLiveHosted, setStandaloneThinking, walkerTui } from "./labels.js";
 import { isHiddenThinkingRegion, isSpacerLike } from "./tree.js";
@@ -212,7 +212,7 @@ const newSkipReasons = (): SkipReasons => ({
 /** Thinking-toggle children (Pi wraps each hidden-thinking label in a
  *  MouseRegion) whose inner text carries our label: exactly the children
  *  a partial detach may remove. Structural match only — no Pi imports. */
-function hiddenLabelKids(row: unknown, _label?: unknown): unknown[] {
+function hiddenLabelKids(row: unknown): unknown[] {
   const kids: unknown[] = [];
   try {
     const container = (row as { contentContainer?: { children?: unknown[] } })?.contentContainer;
@@ -571,22 +571,6 @@ function ownsToolInRun(message: unknown, runId: number): boolean {
   return false;
 }
 
-/** Prose that renders AFTER the thinking within its own message. Pi paints
- *  the row in content order and mounts the tool components after the whole
- *  row, so that prose always lands between the thinking and any later block.
- *  A thinking followed by its own message's prose must never be hoisted into
- *  that block — it would read as if it happened after the prose. */
-function ownProseAfterThinking(message: unknown): boolean {
-  const content = (message as { content?: unknown })?.content;
-  if (!Array.isArray(content)) return false;
-  let lastThinking = -1;
-  content.forEach((block, i) => {
-    if ((block as { type?: unknown } | null | undefined)?.type === "thinking") lastThinking = i;
-  });
-  if (lastThinking < 0) return false;
-  return content.slice(lastThinking + 1).some(isVisibleTextBlock);
-}
-
 function messageVisibleToUser(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
   const role = (message as { role?: unknown }).role;
@@ -851,12 +835,12 @@ export function reconcileLiveThinking(pi: ExtensionAPI, message?: unknown): numb
       }
       return 0;
     }
-    const proseAfter = ownProseAfterThinking(msg);
+    const proseAfter = hasProseAfterThinking(msg);
     const visible = hasVisibleText((msg as { content?: unknown } | undefined)?.content);
     // A mixed streaming row only stays hosted when its thinking is followed
     // by prose (the answer began; the thinking is done). Prose before the
     // thinking still renders a standalone block above it; fail open there.
-    if (visible && (!proseAfter || hasVisibleBeforeThinking(msg))) {
+    if (visible && (!proseAfter || hasProseBeforeThinking(msg))) {
       if (existing) {
         removeLiveThinking(row);
         restoreThinkingLabel(row, pi);
@@ -991,19 +975,6 @@ function buildDetachIndex(tui: unknown, sessionManager: unknown): DetachIndex {
 /** Does this row paint prose BEFORE its first non-blank thinking run?
  *  Pi renders content in order, so a thinking after prose must not attach
  *  backward across that prose into the block above it. */
-function hasVisibleBeforeThinking(message: unknown): boolean {
-  const content = (message as { content?: unknown })?.content;
-  if (!Array.isArray(content)) return false;
-  for (const block of content) {
-    if (isVisibleTextBlock(block)) return true;
-    if ((block as { type?: unknown } | null | undefined)?.type === "thinking" &&
-        ((block as { thinking?: unknown }).thinking ?? "").toString().trim() !== "") {
-      return false;
-    }
-  }
-  return false;
-}
-
 /** Segment gate: a thinking attaches only within its own visible segment —
  *  never across a user message, agent prose, or visible custom block.
  *  Mounted tree order and entry order EACH veto: trees hold the live rows
@@ -1022,11 +993,11 @@ function segmentClear(index: DetachIndex, thinkIdx: number, thinkMsg: unknown, t
   const ci = index.toolEntryIdx.get(toolCallId);
   // Forward attach = the tool comes at or after the thinking's message.
   const forward = mountedAt !== undefined ? mountedAt >= thinkIdx : (ti !== undefined && ci !== undefined && ci >= ti);
-  if (forward && ownProseAfterThinking(thinkMsg)) return false;
+  if (forward && hasProseAfterThinking(thinkMsg)) return false;
   // Backward attach would put the thinking above prose that actually came
   // before it (Pi renders content in order). Forward/next-run attachment is
   // still correct: that block sits below the prose.
-  if (!forward && hasVisibleBeforeThinking(thinkMsg)) return false;
+  if (!forward && hasProseBeforeThinking(thinkMsg)) return false;
   if (ti !== undefined && ci !== undefined) {
     const lo = Math.min(ti, ci), hi = Math.max(ti, ci);
     for (let k = lo + 1; k < hi; k++) {
@@ -1145,8 +1116,8 @@ export function detachPass(
         // Keep a mixed row's hosted live thinking while its answer streams;
         // the liveDone flag stops the spinner and the completed pass adopts
         // the item at message_end.
-        const keepMixed = !settled && visible && ownProseAfterThinking(message) &&
-          !hasVisibleBeforeThinking(message);
+        const keepMixed = !settled && visible && hasProseAfterThinking(message) &&
+          !hasProseBeforeThinking(message);
         if (settled || (visible && !keepMixed)) {
           removeLiveThinking(row);
           clearPartialDetachedRow(row);
@@ -1157,7 +1128,7 @@ export function detachPass(
       // A tool in the thinking's own message mounts after the whole row, so
       // prose that follows the thinking still lands between them. Treat that
       // as a forward attach (vetoed) instead of direct evidence.
-      if (runId !== undefined && ownProseAfterThinking(message)) runId = undefined;
+      if (runId !== undefined && hasProseAfterThinking(message)) runId = undefined;
       if (runId === undefined) {
         // Live-edge guard: a thinking row whose message is not yet persisted
         // has no settled home — its tools may not have rendered (the poll
@@ -1211,7 +1182,7 @@ export function detachPass(
         // only) instead of leaving the thinking outside until a tick.
         if ((row as { isStreaming?: unknown })?.isStreaming === true) {
           const futureText = extractThinkingText(message);
-          const future = futureText && !ownProseAfterThinking(message) &&
+          const future = futureText && !hasProseAfterThinking(message) &&
             !hasVisibleText((message as { content?: unknown } | undefined)?.content)
             ? futureOwnTool(message) : undefined;
           if (future && futureText) {
@@ -1265,8 +1236,8 @@ export function detachPass(
       if (runId !== undefined && (row as { isStreaming?: unknown })?.isStreaming === true) {
         const text = extractThinkingText(message);
         const visible = hasVisibleText((message as { content?: unknown } | undefined)?.content);
-        const mixedProse = visible && ownProseAfterThinking(message) &&
-          !hasVisibleBeforeThinking(message);
+        const mixedProse = visible && hasProseAfterThinking(message) &&
+          !hasProseBeforeThinking(message);
         if (text && (!visible || mixedProse)) {
           // A same-message toolCall whose component has not mounted yet
           // already names the future run: anchor before it (above the tool
@@ -1280,7 +1251,7 @@ export function detachPass(
         skip("streaming");
         continue;
       }
-      if (runId !== undefined && ownProseAfterThinking(message) && ownsToolInRun(message, runId) &&
+      if (runId !== undefined && hasProseAfterThinking(message) && ownsToolInRun(message, runId) &&
           !runOwnerAbove(index, runId, i)) {
         // The row's own tool mounts below the row, so attaching the thinking
         // to that run would put the preview below prose that actually
@@ -1317,7 +1288,6 @@ export function detachPass(
         // thinking text — so a stock row can never match. Requiring a
         // middle ellipsis was wrong: a short thinking has none, and every
         // such row was vetoed as unsafe (the visible stray label).
-        const label = (row as { hiddenThinkingLabel?: unknown }).hiddenThinkingLabel;
         // Our managed-row map is the identity proof; label matching is the
         // fallback for synthetic rows. Narrow widths middle-truncate the
         // preview so a fixed 20-char stem check rejected our own label.
@@ -1326,7 +1296,7 @@ export function detachPass(
           skip("unsafe");
           continue;
         }
-        if (runOwnerAbove(index, runId, i) && hasVisibleBeforeThinking(message)) {
+        if (runOwnerAbove(index, runId, i) && hasProseBeforeThinking(message)) {
           // The block is above this row, but the prose came before the
           // thinking. Detaching would print the thinking above prose that
           // actually preceded it; keep the row's own label below that prose.
@@ -1338,7 +1308,7 @@ export function detachPass(
           skip("prosebefore");
           continue;
         }
-        partialKids = hiddenLabelKids(row, label);
+        partialKids = hiddenLabelKids(row);
         if (partialKids.length === 0) {
           // Already stashed for this run: the row's thinking kid is gone and
           // only the prose remains. A rebuild re-adds the kid, so re-detach

@@ -9,7 +9,7 @@
  * stops matching, everything below bails to stock behavior (never throws).
  */
 import { Container, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasThinkingText, hasVisibleText, isVisibleTextBlock, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, truncateMiddle, wheelFrameAt } from "./logic.js";
+import { ROW_RAIL, WHEEL_FRAMES, extractThinkingText, formatCharCount, formatRunDuration, hasProseAfterThinking, hasProseBeforeThinking, hasThinkingText, hasVisibleText, labelBudget, padLabel, stripAnsi, thinkingLabelForWidth, thinkingPreview, thinkingRunCount, truncateMiddle, wheelFrameAt } from "./logic.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { currentColumns, isHiddenThinking, liveOutputPad } from "./settings.js";
 import { CollapsedLine, cachedThinkingMarkdown, dimText as dim, quietText as quiet, type MarkdownSlot } from "./line.js";
@@ -568,45 +568,12 @@ interface StandaloneInfo {
   duration?: number;
 }
 
-/** True when a visible prose block comes after a non-blank thinking run.
- *  That prose starts the answer, so the thinking block is done even though
- *  Pi's assistant message is still streaming. */
-function hasProseAfterThinking(message: unknown): boolean {
-  const content = (message as { content?: unknown } | undefined)?.content;
-  if (!Array.isArray(content)) return false;
-  let sawThinking = false;
-  for (const block of content) {
-    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
-    if (part?.type === "thinking") {
-      if (typeof part.thinking === "string" && part.thinking.trim() !== "") sawThinking = true;
-    } else if (isVisibleTextBlock(block) && sawThinking) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** A message is settled when Pi assigned any stop reason other than the
  *  empty/pending marker. `length` is a final stop: the answer was truncated,
  *  not still streaming. */
 function messageComplete(message: unknown): boolean {
   const stop = (message as { stopReason?: unknown } | undefined)?.stopReason;
   return typeof stop === "string" && stop !== "" && stop !== "pending";
-}
-
-/** True when prose comes before a non-blank thinking run: the thinking must
- *  stay below that prose, so a standalone block above the row would lie. */
-function hasProseBeforeThinking(message: unknown): boolean {
-  const content = (message as { content?: unknown } | undefined)?.content;
-  if (!Array.isArray(content)) return false;
-  let sawProse = false;
-  for (const block of content) {
-    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
-    if (isVisibleTextBlock(block)) sawProse = true;
-    else if (part?.type === "thinking" &&
-      typeof part.thinking === "string" && part.thinking.trim() !== "" && sawProse) return true;
-  }
-  return false;
 }
 
 /** The block's own clock: message timestamp to durationMs (settled) or to

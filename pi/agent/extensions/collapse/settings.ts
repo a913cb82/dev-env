@@ -29,7 +29,11 @@ export function liveOutputPad(pi: ExtensionAPI): number {
 
 /** Live terminal width (tty only). */
 export function currentColumns(): number | undefined {
-  return typeof process.stdout?.columns === "number" ? process.stdout.columns : undefined;
+  try {
+    return typeof process.stdout?.columns === "number" ? process.stdout.columns : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Detach-hiding of thinking rows: on by default so thinking merges into

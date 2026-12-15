@@ -413,7 +413,7 @@ export function summarizeBashCommand(command: string): string {
   return collapseWhitespace(text.length > BASH_SUMMARY_WINDOW ? safeHead(text, BASH_SUMMARY_WINDOW) : text);
 }
 
-export interface ReadLineParts {
+interface ReadLineParts {
   dir: string;
   base: string;
   range: string;
@@ -647,9 +647,24 @@ export function hasThinkingText(message: unknown): boolean {
   });
 }
 
-/** Number of Pi-visible thinking runs in a message. Pi coalesces adjacent
- *  thinking blocks into one hidden label; blank-only runs contribute
- *  nothing. A non-thinking block (text, tool call) separates runs. */
+/** One maximal run of adjacent thinking blocks, starting at `start`.
+ *  Pi coalesces adjacent thinking blocks into one hidden label/run; a
+ *  non-thinking block (text, tool call) ends the run. Blank-only runs are
+ *  reported as !nonBlank and never consume a run index. */
+function scanThinkingRun(
+  content: unknown[],
+  start: number,
+): { end: number; nonBlank: boolean } {
+  let end = start;
+  let nonBlank = false;
+  for (; end < content.length; end++) {
+    const peer = content[end] as { type?: unknown; thinking?: unknown } | null | undefined;
+    if (peer?.type !== "thinking") break;
+    if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") nonBlank = true;
+  }
+  return { end, nonBlank };
+}
+
 /** The non-blank thinking runs of one assistant message, in content order.
  *  Adjacent thinking blocks are one run (Pi renders them as one hidden label);
  *  a run separated by text or a tool call is a separate block and gets its
@@ -661,16 +676,18 @@ export function extractThinkingRuns(message: unknown): string[] {
   for (let i = 0; i < content.length; i++) {
     const block = content[i] as { type?: unknown; thinking?: unknown } | null | undefined;
     if (block?.type !== "thinking") continue;
-    const parts: string[] = [];
-    for (; i < content.length; i++) {
-      const peer = content[i] as { type?: unknown; thinking?: unknown } | null | undefined;
-      if (peer?.type !== "thinking") break;
-      if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") {
-        parts.push(peer.thinking);
+    const { end, nonBlank } = scanThinkingRun(content, i);
+    if (nonBlank) {
+      const parts: string[] = [];
+      for (let j = i; j < end; j++) {
+        const peer = content[j] as { thinking?: unknown } | null | undefined;
+        if (typeof peer?.thinking === "string" && peer.thinking.trim() !== "") {
+          parts.push(peer.thinking);
+        }
       }
+      runs.push(parts.join("\n\n"));
     }
-    i--;
-    if (parts.length > 0) runs.push(parts.join("\n\n"));
+    i = end - 1;
   }
   return runs;
 }
@@ -686,6 +703,39 @@ export function hasVisibleText(content: unknown): boolean {
   return content.some(isVisibleTextBlock);
 }
 
+/** True when a visible prose block comes after a non-blank thinking run.
+ *  That prose starts the answer, so the thinking is done even while Pi's
+ *  assistant message is still streaming. */
+export function hasProseAfterThinking(message: unknown): boolean {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  let sawThinking = false;
+  for (const block of content) {
+    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
+    if (part?.type === "thinking") {
+      if (typeof part.thinking === "string" && part.thinking.trim() !== "") sawThinking = true;
+    } else if (isVisibleTextBlock(block) && sawThinking) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when prose comes before a non-blank thinking run: the thinking must
+ *  stay below that prose, so a standalone block above the row would lie. */
+export function hasProseBeforeThinking(message: unknown): boolean {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return false;
+  let sawProse = false;
+  for (const block of content) {
+    const part = block as { type?: unknown; thinking?: unknown } | null | undefined;
+    if (isVisibleTextBlock(block)) sawProse = true;
+    else if (part?.type === "thinking" &&
+      typeof part.thinking === "string" && part.thinking.trim() !== "" && sawProse) return true;
+  }
+  return false;
+}
+
 export function extractThinkingText(message: {
   role?: unknown;
   content?: unknown;
@@ -697,10 +747,10 @@ export function extractThinkingText(message: {
 }
 
 /** Does anything visible render ABOVE this message's first tool call?
- *  Mirrors Pi's own test in AssistantMessageComponent (trimmed text or
- *  trimmed thinking), so tool rows may merge across turns only when no
- *  visible block would be left between them. Content after the first tool
- *  call renders below the rows and does not split them. */
+ *  Only visible prose/custom text counts: hidden thinking renders as a
+ *  one-line label that detach absorbs into the run, so it must never split
+ *  it. Content after the first tool call renders below the rows and does
+ *  not split them. */
 export function hasLeadingVisibleContent(message: {
   role?: unknown;
   content?: unknown;
@@ -1141,13 +1191,8 @@ function scanThinkingContent(
     } else if (block?.type === "toolCall") {
       hasToolCalls = true;
     } else if (block?.type === "thinking") {
-      let nonBlank = false;
-      for (; i < content.length; i++) {
-        const peer = content[i];
-        if (peer?.type !== "thinking") break;
-        if (typeof peer.thinking === "string" && peer.thinking.trim() !== "") nonBlank = true;
-      }
-      i--;
+      const { end, nonBlank } = scanThinkingRun(content, i);
+      i = end - 1;
       if (!nonBlank) continue;
       const override =
         thinkingVisibilityOverrides instanceof Map

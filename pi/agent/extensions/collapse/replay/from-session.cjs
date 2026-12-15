@@ -6,7 +6,7 @@
 // deltas, tool_execution_start, message_end, tool results, and poll ticks in
 // between (the extension converges on a 1s timer in production).
 //
-//   node replay/from-session.cjs <session.jsonl> [--turn N] [--ticks]
+//   node replay/from-session.cjs <session.jsonl> [--turn N] [--rows]
 //
 // --turn N replays the Nth-from-last turn (1 = last). Default 1.
 const fs = require("node:fs");
@@ -21,7 +21,7 @@ function lastTurns(messages) {
 async function main() {
   const file = process.argv[2];
   if (!file) {
-    console.error("usage: node replay/from-session.cjs <session.jsonl> [--turn N] [--ticks]");
+    console.error("usage: node replay/from-session.cjs <session.jsonl> [--turn N] [--rows]");
     process.exit(2);
   }
   const turnArg = process.argv.indexOf("--turn");

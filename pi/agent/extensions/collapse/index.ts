@@ -53,7 +53,6 @@ import {
   resetDetachState,
   runThinkingCount,
   runThinkingForTool,
-  runThinkingItems,
 } from "./detach.js";
 export {
   detachDiag,
@@ -62,7 +61,6 @@ export {
   resetDetachState,
   runThinkingCount,
   runThinkingForTool,
-  runThinkingItems,
 };
 import {
   captureWalkerTui,
@@ -131,7 +129,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 120;
+const COLLAPSE_REVISION = 121;
 
 
 const WRAP_SLOT = "__collapseWrapTool";

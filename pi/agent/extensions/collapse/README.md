@@ -187,8 +187,8 @@ right after the capturing render commits (post-reload rows settle in
 milliseconds), and every thinking row carries an `updateContent` shadow
 that re-heals its spacer synchronously after Pi's own rebuilds
 (streaming deltas, click-toggles). No Pi sources
-are touched and no prototype is modified. `/collapse` reports
-`wrap: N wrapped, M spacers dropped`.
+are touched and no prototype is modified. `/collapse` reports the live wrap:
+`wrap: active (total N wrapped, M spacer(s), K synced; last pass ...)`.
 
 **Transcript rebuilds are safe.** Startup, compaction, session switch, fork and
 tree navigation re-render history. During a rebuild each historical tool gets
@@ -550,23 +550,24 @@ values are sliced to their head, only `length` is read for the count, and a
 ## Diagnostics
 
 `/collapse` reports the loaded revision, the mode, the newest run's row count,
-recent run boundaries, the current thinking label, and the render-wrap status.
+recent run boundaries, the thinking-label source (`default (Pi stock)`), and
+the render-wrap status.
 If rows show an unexpected gap, the boundary list names what split them.
 
 ## Layout
 
 | File | Responsibility |
 | --- | --- |
-| `index.ts` | registration, events, poller, thinking label |
+| `index.ts` | registration, events, poller, breather, `/collapse` diagnostics |
 | `rows.ts` | row painting, the stock cell a row opens, tool wrappers, the opt-in slot for foreign tools |
-| `trace.ts` | run registry, boundaries, history phase, diagnostics |
+| `trace.ts` | run registry, boundaries, history phase, planned-run application, diagnostics |
 | `settings.ts` | read-live Pi settings (`hideThinkingBlock`, `outputPad`, columns) |
-| `labels.ts` | tree-walk per-row thinking labels (settle + live block), standalone block view, walker widget, reconcile |
+| `labels.ts` | tree-walk per-row thinking labels (settle + live block), standalone/mixed blocks, label regions, walker widget, reconcile |
 | `line.ts` | shared one-line renderer, thinking Markdown, run headers, tool rows, footers, and standalone blocks |
 | `detach.ts` | thinking-row detach (on by default; `COLLAPSE_HIDE_THINKING=0` opts out) |
-| `wrap.ts` | per-instance render wrap deleting the run owner's leading blank |
-| `tree.ts` | duck-typed TUI node helpers shared by wrap/detach (`classNameOf`, `isSpacerLike`) |
-| `logic.ts` | pure helpers (summaries, truncation, label sizing) |
+| `wrap.ts` | per-instance render wrap deleting the run owner's leading blank, row update sync |
+| `tree.ts` | duck-typed TUI node helpers shared by wrap/detach/labels (`classNameOf`, `isSpacerLike`, `isHiddenThinkingRegion`) |
+| `logic.ts` | pure helpers (summaries, truncation, label sizing, tool run planning, tool timings, context entries) |
 
 Registry entries are pruned when `session_start` names the current branch:
 registrations from a previous session cannot blank a row that is still on
@@ -611,9 +612,11 @@ persistence order is emulated, but it is asserted: extension handlers run
 before the UI listener, and `message_end` sees the branch BEFORE
 `SessionManager.appendMessage`. The session manager exposes `getBranch`,
 `getEntries`, and `buildContextEntries` over the same entry array, and the
-driver mounts from the compaction-aware context just like Pi. `/reload`
-loads a fresh extension module, clears state, mounts the rebuilt chat, then emits
-`session_start(reason="reload")`; it does not reuse the old module.
+driver mounts from the compaction-aware context just like Pi. `restore`
+emits `session_start(reason="startup")`, `restoreLate` emits `reason="resume"`,
+and `/reload` loads a fresh extension module, clears state, mounts the rebuilt
+chat, then emits `session_start(reason="reload")`; it does not reuse the old
+module.
 
 ```
 node replay/record.cjs <session.jsonl> [--from N] [--to N] [--out <name>]

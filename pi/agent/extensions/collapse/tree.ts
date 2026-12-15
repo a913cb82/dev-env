@@ -1,4 +1,4 @@
-/** Tiny tree-shape helpers shared by the wrap and detach passes.
+/** Tiny tree-shape helpers shared by the wrap, detach, and labels passes.
  *
  *  Pi's components are duck-typed by class name, never `instanceof`: jiti
  *  loads modules more than once, so an instance can come from a different

@@ -101,7 +101,4 @@ function takeEnv(keys) {
   };
 }
 
-/** One event-loop turn, for deterministic setImmediate-scheduled passes. */
-const flushImmediate = () => new Promise((resolve) => setImmediate(resolve));
-
-module.exports = { preserveColumns, withDateNow, withEnv, takeEnv, flushImmediate };
+module.exports = { preserveColumns, withDateNow, withEnv, takeEnv };

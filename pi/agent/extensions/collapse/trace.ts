@@ -264,7 +264,7 @@ export function traceBoundary(reason = "?") {
   return reason;
 }
 /** Same-turn split (leading/trailing prose): new run, same turn. */
-export function traceSoftBoundary(reason = "?") {
+function traceSoftBoundary(reason = "?") {
   traceRunId = allocRunId();
   boundaryReasons.push(`${reason}#${traceRunId}`);
   if (boundaryReasons.length > 8) boundaryReasons.shift();

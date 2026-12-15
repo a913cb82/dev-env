@@ -120,7 +120,7 @@ export function cancelScheduledWrappingPass(owner?: ExtensionAPI): void {
  *  live gate still holds. The gate re-evaluates per call, so a toggle to
  *  visible thinking (Markdown children) simply stops healing. Returns true
  *  when this call installed the shadow. */
-export function syncRowUpdates(
+function syncRowUpdates(
   row: unknown,
   pi: ExtensionAPI,
   getPrev?: () => unknown,
@@ -380,7 +380,7 @@ function isToolComponent(node: unknown): node is {
  *  render through the self shell; foreign/default shells keep their
  *  `Spacer`+`Box` chrome), and the first tool of its trace run (non-owners
  *  render `[]`, nothing to strip). */
-export function isWrappable(node: unknown, pi: ExtensionAPI): boolean {
+function isWrappable(node: unknown, pi: ExtensionAPI): boolean {
   try {
     if (!isHiddenThinking(pi)) return false;
     if (!isToolComponent(node)) return false;

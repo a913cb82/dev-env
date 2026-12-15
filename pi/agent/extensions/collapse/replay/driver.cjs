@@ -21,7 +21,8 @@
 //   {op:"custom", text, customType?}    visible custom message row
 //   {op:"start", id, timestamp?}        assistant message_start (mounts row)
 //   {op:"thinking"|"text", id, text}    append block + message_update
-//   {op:"tool", id, toolId, name, args} append toolCall + real tool host
+//   {op:"tool", id, toolId, name, args, partial?} append toolCall + real tool host
+//                                        (partial: true mounts before execution start)
 //   {op:"end", id, stop, timestamp?, durationMs?} assistant message_end, then persist
 //   {op:"abort", id, stop?}             abort branch (error results in UI)
 //   {op:"result", toolId, text, timestamp?, durationMs?} tool_execution_end + toolResult events

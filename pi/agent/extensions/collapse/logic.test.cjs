@@ -848,6 +848,20 @@ function check(name, cond, extra) {
     check("duration rejects negative and non-finite", d(-1) === "" && d(NaN) === "" && d(Infinity) === "", "");
   }
 
+  // Shared prose/thinking predicates ignore blank-only thinking runs.
+  {
+    check("blank thinking before prose is not proseAfter",
+      !logic.hasProseAfterThinking({ content: [{ type: "thinking", thinking: "  " }, { type: "text", text: "answer" }] }), "");
+    check("nonblank thinking before prose is proseAfter",
+      logic.hasProseAfterThinking({ content: [{ type: "thinking", thinking: "ponder" }, { type: "text", text: "answer" }] }), "");
+    check("thinking after prose only is not proseAfter",
+      !logic.hasProseAfterThinking({ content: [{ type: "text", text: "lead" }, { type: "thinking", thinking: "ponder" }] }), "");
+    check("prose before blank thinking is not proseBefore",
+      !logic.hasProseBeforeThinking({ content: [{ type: "text", text: "lead" }, { type: "thinking", thinking: " " }] }), "");
+    check("prose before nonblank thinking is proseBefore",
+      logic.hasProseBeforeThinking({ content: [{ type: "text", text: "lead" }, { type: "thinking", thinking: "ponder" }] }), "");
+  }
+
   if (failures > 0) {
     console.error(`${failures} failure(s)`);
     process.exit(1);

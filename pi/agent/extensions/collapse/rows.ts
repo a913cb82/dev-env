@@ -269,7 +269,7 @@ function makeLeftFor(
 /** One built-in tool: how to create the stock definition, how to summarize
  *  its call, and which arguments that summary already shows. Keeping these
  *  together means a tool cannot drift between registration and rendering. */
-export interface BuiltinTool {
+interface BuiltinTool {
   create: (cwd: string) => any;
   left: (theme: Theme, args: any, isError: boolean) => string;
   shown: readonly string[];
