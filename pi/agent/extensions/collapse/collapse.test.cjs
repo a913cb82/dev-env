@@ -565,6 +565,10 @@ function clickFirstRow(comp) {
   {
     factory(pi); // reclaim slots with the primary mock (8c used a fresh one)
     resetTrace();
+    await pi.handlers.get("session_start")[0](
+      {},
+      { hasUI: true, ui: { setHiddenThinkingLabel() {} }, sessionManager: { getEntries: () => [] } },
+    );
     const poll = globalThis.__collapsePollTick;
     check("poll slot installed", !!poll?.tick && !!poll?.timer, typeof poll);
     const read = pi.tools.get("read");
@@ -1261,6 +1265,17 @@ function clickFirstRow(comp) {
     check("session_tree failure is contained", !threw, "handler threw");
     check("session_tree fallback arms history phase",
       (await status()).includes("session-tree"), (await status()).slice(-160));
+    let compactThrew = false;
+    try {
+      await piF.handlers.get("session_compact")[0]({}, {
+        get sessionManager() { throw new Error("hostile compact context"); },
+      });
+    } catch {
+      compactThrew = true;
+    }
+    check("session_compact failure is contained", !compactThrew, "handler threw");
+    check("session_compact fallback arms history phase",
+      (await status()).includes("session-compact"), (await status()).slice(-200));
 
     resetTrace();
     await piF.handlers.get("session_start")[0]({}, { hasUI: true, sessionManager: { getEntries: () => [] } });
@@ -7164,12 +7179,16 @@ function clickFirstRow(comp) {
     try {
       const before = mod.wrapStatus();
       mod.scheduleWrappingPass(piB);
-      piA.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+      piA.handlers.get("session_shutdown")?.[0]?.({ reason: "fork" });
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
       check("older shutdown leaves the newer scheduled pass alive",
         mod.wrapStatus() !== before,
         JSON.stringify({ before, after: mod.wrapStatus() }));
+      const notes = [];
+      await piB.commands.get("collapse").handler("", { ui: { notify: (m) => notes.push(m) } });
+      check("older shutdown does not arm shared history phase",
+        !notes.join("").includes("shutdown:fork"), notes.join("").slice(-200));
     } finally {
       piB.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
     }
@@ -7516,6 +7535,75 @@ function clickFirstRow(comp) {
     traceLib.pruneTrace(new Set());
     check("prune drops history timing outside keepIds",
       traceLib.timingStatus().includes("history=0 windows"), traceLib.timingStatus());
+  }
+
+  // 130. A newer activation starts with fresh breathing/diagnostic state
+  // instead of inheriting counters from the module's previous activation.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piA = createMockPi();
+    factory(piA);
+    let piB;
+    try {
+      const bash = piA.tools.get("bash");
+      const args = { command: "sleep 1" };
+      const ctx = {
+        args, toolCallId: "activation-breathe", invalidate: () => {}, lastComponent: undefined,
+        state: {}, cwd: "/repo", executionStarted: true, argsComplete: true, isPartial: true,
+        expanded: false, showImages: true, isError: false,
+      };
+      bash.renderCall(args, theme, ctx);
+      mod.breatheTick(piA);
+      const notesA = [];
+      await piA.commands.get("collapse").handler("", { ui: { notify: (m) => notesA.push(m) } });
+      check("first activation breathe tick counted",
+        notesA.join("").includes("ticks=1"), notesA.join("").slice(-200));
+      piB = createMockPi();
+      factory(piB);
+      mod.breatheTick(piB);
+      const notesB = [];
+      await piB.commands.get("collapse").handler("", { ui: { notify: (m) => notesB.push(m) } });
+      check("new activation starts from zero breathe ticks",
+        notesB.join("").includes("ticks=1"), notesB.join("").slice(-200));
+    } finally {
+      piB?.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
+  }
+
+  // 131. A throwing getSettings must fail open to visible thinking rather
+  // than aborting the whole poll tick before visibility-toggle pokes run.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piS = createMockPi();
+    factory(piS);
+    try {
+      await piS.handlers.get("session_start")[0]?.({}, {
+        hasUI: true, ui: { setWidget() {}, setHiddenThinkingLabel() {} },
+        sessionManager: { getEntries: () => [] },
+      });
+      const bash = piS.tools.get("bash");
+      const args = { command: "sleep 1" };
+      let invalidated = 0;
+      const ctx = {
+        args, toolCallId: "settings-fail", invalidate: () => { invalidated++; },
+        lastComponent: undefined, state: {}, cwd: "/repo", executionStarted: true,
+        argsComplete: true, isPartial: false, expanded: false, showImages: true, isError: false,
+      };
+      bash.renderCall(args, theme, ctx);
+      mod.collapseTick(piS);
+      piS.getSettings = () => { throw new Error("settings unavailable"); };
+      mod.collapseTick(piS);
+      const notes = [];
+      await piS.commands.get("collapse").handler("", { ui: { notify: (m) => notes.push(m) } });
+      check("throwing getSettings tick still pokes known tools",
+        invalidated > 0, JSON.stringify({ invalidated, notes: notes.join("").slice(-200) }));
+      check("throwing getSettings reports stock mode",
+        notes.join("").includes("stock sections"), notes.join("").slice(-200));
+    } finally {
+      piS.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
   }
 
   cleanupTestGlobals();

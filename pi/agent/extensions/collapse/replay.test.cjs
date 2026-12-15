@@ -139,12 +139,27 @@ const loadFixture = (name) =>
     const entries = loadFixture("history-split").restore;
     await driver.restore(world, entries);
     const before = driver.dump(world).lines.join("\n");
+    check("restore passes the startup session_start reason",
+      world.events.filter((e) => e.type === "session_start").at(-1)?.reason === "startup",
+      JSON.stringify(world.events.filter((e) => e.type === "session_start")));
     check("restore splits on the user boundary",
       before.split("\n").filter((l) => l.startsWith("▸")).length === 2, before);
     await driver.reload(world);
     const after = driver.dump(world).lines.join("\n");
     check("reload reproduces the restore screenshot", after === before,
       `--- before ---\n${before}\n--- after ---\n${after}`);
+    check("reload passes the reload session_start reason",
+      world.events.filter((e) => e.type === "session_start").at(-1)?.reason === "reload",
+      JSON.stringify(world.events.filter((e) => e.type === "session_start")));
+    const resumeWorld = driver.createWorld(PI, { width: 100 });
+    await driver.restoreLate(resumeWorld, []);
+    check("restoreLate passes the resume session_start reason",
+      resumeWorld.events.filter((e) => e.type === "session_start").at(-1)?.reason === "resume",
+      JSON.stringify(resumeWorld.events.filter((e) => e.type === "session_start")));
+    await driver.reload(resumeWorld);
+    check("empty reload still emits the reload reason",
+      resumeWorld.events.filter((e) => e.type === "session_start").at(-1)?.reason === "reload",
+      JSON.stringify(resumeWorld.events.filter((e) => e.type === "session_start")));
   }
 
   // R2b. a settled transcript must not keep the live wheel: mountTool used
@@ -178,6 +193,31 @@ const loadFixture = (name) =>
     driver.openRun(live, "p1");
     const opened = driver.dump(live).lines;
     check("a live result updates the row", opened.some((l) => l.includes("0.0k")), opened.join("\n"));
+    // The partial op must really mount a partial host (no execution start).
+    const partialWorld = driver.createWorld(PI, { width: 100 });
+    await driver.restore(partialWorld, []);
+    await driver.runLive(partialWorld, [
+      { op: "user", text: "go" },
+      { op: "start", id: "pm2" },
+      { op: "tool", id: "pm2", toolId: "p2", name: "bash", args: { command: "sleep 1" }, partial: true },
+    ]);
+    const partialSlot = partialWorld.toolComps.get("p2");
+    check("partial tool op leaves the host partial and unstarted",
+      !!partialSlot && partialSlot.comp.isPartial === true &&
+        partialSlot.comp.executionStarted === false &&
+        partialSlot.comp.argsComplete === false &&
+        !partialWorld.events.some((e) => e.type === "tool_execution_start"),
+      partialSlot
+        ? JSON.stringify({
+          partial: partialSlot.comp.isPartial,
+          started: partialSlot.comp.executionStarted,
+          argsComplete: partialSlot.comp.argsComplete,
+          events: partialWorld.events.map((e) => e.type),
+        })
+        : "no slot");
+    const partialLines = driver.dump(partialWorld).lines;
+    check("partial tool row shows the live wheel",
+      partialLines.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)), partialLines.join("\n"));
   }
 
   // R3. mid-stream the prose is mounted but unpersisted: entries cannot

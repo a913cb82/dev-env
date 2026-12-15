@@ -131,7 +131,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 119;
+const COLLAPSE_REVISION = 120;
 
 
 const WRAP_SLOT = "__collapseWrapTool";
@@ -359,7 +359,7 @@ function settlePendingHistoryPlan(forceForLive = false): boolean {
   }
 }
 
-/** Ask the next poll(s) to run the full healing pass./** Ask the next poll(s) to run the full healing pass. Events that mount or
+/** Ask the next poll(s) to run the full healing pass. Events that mount or
  *  settle rows can leave work that needs the label -> detach convergence
  *  order; idle ticks then stay cheap. */
 function requestHealingPasses(count = 2): void {
@@ -375,7 +375,7 @@ function collapseTick(pi: ExtensionAPI): void {
     // Startup resume renders history after session_start: merge the
     // deferred plan first so the wrap pass below sees final ownership.
     const settledHistory = settlePendingHistoryPlan();
-    const hidden = (pi?.getSettings?.()?.hideThinkingBlock ?? false) === true;
+    const hidden = isHiddenThinking(pi);
     const cols = currentColumns();
     const pad = liveOutputPad(pi);
     collapseTickCount++;
@@ -414,11 +414,19 @@ export default function (pi: ExtensionAPI) {
   let ownPollTimer: ReturnType<typeof setInterval> | undefined;
   let ownBreatheTimer: ReturnType<typeof setInterval> | undefined;
   const cwd = process.cwd();
-  try {
-    collapseLastHidden = (pi?.getSettings?.()?.hideThinkingBlock ?? false) === true;
-  } catch {
-    collapseLastHidden = undefined;
-  }
+  // A newer activation replaces the shared poll/diagnostic state; an older
+  // activation's shutdown must leave this fresh state alone.
+  collapseSawUI = false;
+  collapseLastHidden = undefined;
+  collapseLastCols = undefined;
+  collapseLastPad = undefined;
+  collapseTickCount = 0;
+  collapseFullPassesLeft = 0;
+  clearPendingHistory();
+  breatheTicks = 0;
+  breatheFallbacks = 0;
+  breatheLastError = "";
+  collapseLastHidden = isHiddenThinking(pi);
 
   pi.registerCommand("collapse", {
     description: "Show collapse extension status (proves this revision is loaded)",
@@ -480,8 +488,6 @@ export default function (pi: ExtensionAPI) {
       // one, rendering its history before the new session_start. Arm only
       // here (after a cancellable session_before_* has passed), never on the
       // before event: a cancelled switch/fork must not split the live run.
-      const reason = (event as { reason?: unknown } | undefined)?.reason;
-      if (typeof reason === "string" && reason !== "quit") armHistoryPhase(`shutdown:${reason}`);
       const g = globalThis as Record<string, unknown>;
       // Only clear state this activation still owns: a newer activation may
       // already have replaced the slot or timer.
@@ -502,6 +508,8 @@ export default function (pi: ExtensionAPI) {
     ownPollTimer = undefined;
     ownBreatheTimer = undefined;
     if (activation === newestActivation) {
+      const reason = (event as { reason?: unknown } | undefined)?.reason;
+      if (typeof reason === "string" && reason !== "quit") armHistoryPhase(`shutdown:${reason}`);
       collapseUi = undefined;
       collapseSawUI = false;
       collapseLastHidden = undefined;
@@ -722,7 +730,9 @@ export default function (pi: ExtensionAPI) {
       noteSessionManager(ctx?.sessionManager);
       prepareHistoryRebuild(pi, ctx?.sessionManager, "session-compact", isOwnTool);
     } catch {
-      // Cosmetic only: a missed prune retains memory, never breaks a render.
+      // Fail open: arm the history phase so a failed plan still keeps the
+      // rebuilt transcript one-run-per-tool until settled.
+      armHistoryPhase("session-compact");
     }
   });
   // Tree navigation emits session_tree BEFORE interactive-mode clears the

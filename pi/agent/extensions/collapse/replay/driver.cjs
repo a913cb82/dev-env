@@ -160,6 +160,7 @@ function createWorld(PIloaded, { width = 100, hideThinkingBlock = true, clock = 
     events.push({
       seq: ++seq, side, type,
       role: data?.message?.role,
+      reason: data?.reason,
       entryCount: entries.length,
       ...extra,
     });
@@ -254,6 +255,7 @@ function mountTool(world, name, toolCallId, args, { partial = false, started = f
   } else if (partial) {
     // A call first appears while its arguments are still streaming.
     host.isPartial = true;
+    host.updateDisplay();
   }
   slot.inner = host.callRendererComponent ?? slot.inner;
   return host;
@@ -368,10 +370,10 @@ function mountSummary(world, entry) {
 // Restore: entries load BEFORE session_start (production order — the
 // manager already holds them), then mount every entry oldest-first,
 // then converge over several poll ticks.
-async function restore(world, entries) {
+async function restore(world, entries, reason = "startup") {
   return withWorldClock(world, async () => {
     for (const entry of entries) world.entries.push(entry);
-    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    await world.fire("session_start", { reason }, { hasUI: true, ui: world.ui, sessionManager: world.sm });
     mountEntries(world, contextEntries(entries));
     ticks(world);
   });
@@ -380,11 +382,11 @@ async function restore(world, entries) {
 // Restore variant for `pi -r`: history mounts BEFORE session_start (the
 // registry is non-empty when the event lands, so the start seals instead
 // of arming). Same converge after.
-async function restoreLate(world, entries) {
+async function restoreLate(world, entries, reason = "resume") {
   return withWorldClock(world, async () => {
     for (const entry of entries) world.entries.push(entry);
     mountEntries(world, contextEntries(entries));
-    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    await world.fire("session_start", { reason }, { hasUI: true, ui: world.ui, sessionManager: world.sm });
     ticks(world);
   });
 }
@@ -518,14 +520,26 @@ async function runOps(world, ops) {
       // host for a newly seen call, then tool_execution_start marks it.
       mountPendingTools(world, copy);
       world.log("ui", "message_update", { message: copy });
-      await world.fire("tool_execution_start", {
-        toolName: op.name, toolCallId: op.toolId, args: op.args ?? {},
-      }, {});
-      const host = world.toolComps.get(op.toolId)?.comp;
-      if (host) {
-        host.markExecutionStarted();
-        world.log("ui", "tool_execution_start", { toolCallId: op.toolId });
-        refreshTool(world, op.toolId);
+      if (op.partial === true) {
+        // Arguments are still streaming: mount the host as partial, without
+        // the execution-start event that marks it fully started.
+        const host = world.toolComps.get(op.toolId)?.comp;
+        if (host) {
+          host.isPartial = true;
+          host.updateDisplay();
+          refreshTool(world, op.toolId);
+        }
+        world.log("ui", "tool_mount_partial", { toolCallId: op.toolId });
+      } else {
+        await world.fire("tool_execution_start", {
+          toolName: op.name, toolCallId: op.toolId, args: op.args ?? {},
+        }, {});
+        const host = world.toolComps.get(op.toolId)?.comp;
+        if (host) {
+          host.markExecutionStarted();
+          world.log("ui", "tool_execution_start", { toolCallId: op.toolId });
+          refreshTool(world, op.toolId);
+        }
       }
     } else if (op.op === "end" || op.op === "abort") {
       const message = world.messages.get(op.id);
@@ -610,7 +624,7 @@ async function reload(world) {
     const clock = { value: world.clock?.value ?? DEFAULT_CLOCK };
     const fresh = await loadPi();
     const next = createWorld(fresh, { width, hideThinkingBlock, clock });
-    await restoreLate(next, entries);
+    await restoreLate(next, entries, "reload");
     Object.assign(world, next);
     return world;
   });
@@ -658,10 +672,10 @@ function openRun(world, toolCallId) {
 // arms the deferred plan), mount history with the registry still empty, and
 // leave the plan pending. The next poll (collapseTick) settles it — possibly
 // mid-turn, which is exactly where a re-plan can scatter live runs.
-async function armRestore(world, entries) {
+async function armRestore(world, entries, reason = "startup") {
   return withWorldClock(world, async () => {
     for (const entry of entries) world.entries.push(entry);
-    await world.fire("session_start", {}, { hasUI: true, ui: world.ui, sessionManager: world.sm });
+    await world.fire("session_start", { reason }, { hasUI: true, ui: world.ui, sessionManager: world.sm });
     mountEntries(world, contextEntries(entries));
   });
 }
