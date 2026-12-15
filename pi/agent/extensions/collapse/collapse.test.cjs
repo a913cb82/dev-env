@@ -7112,6 +7112,259 @@ function clickFirstRow(comp) {
     }
   }
 
+  // 124. A completed stopReason "length" row is settled: no spinner and no
+  // message age displayed as thinking time, with or without durationMs.
+  {
+    const labelsLib = await loadLabels();
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const columns = preserveColumns();
+    columns.set(100);
+    const now = 1700000000000;
+    try {
+      await withDateNow(now, async () => {
+        const msg = {
+          role: "assistant", timestamp: now - 2700000, stopReason: "length",
+          content: [
+            { type: "thinking", thinking: "truncated thinking body" },
+            { type: "text", text: "PARTIAL ANSWER VISIBLE" },
+          ],
+        };
+        const row = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        row.updateContent(msg, false);
+        labelsLib.setActiveTheme(theme);
+        labelsLib.captureWalkerTui({ children: [row] });
+        labelsLib.setStandaloneThinking(msg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const closed = row.render(100).map(plainText);
+        check("length stop row is settled and timeless",
+          closed.some((l) => l.includes("▸1 thinking")) &&
+            !closed.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)) &&
+            !closed.some((l) => l.includes("45m")) &&
+            closed.some((l) => l.includes("PARTIAL ANSWER VISIBLE")),
+          JSON.stringify(closed));
+        const labelY = closed.findIndex((l) => l.includes("▸1 thinking"));
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: labelY, width: 100, height: 40,
+        });
+        const opened = row.render(100).map(plainText);
+        check("length stop preview agrees on settled rail",
+          opened.some((l) => l.includes("\u258f")) &&
+            !opened.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)) &&
+            opened.some((l) => l.includes("PARTIAL ANSWER VISIBLE")),
+          JSON.stringify(opened));
+
+        const quietMsg = {
+          role: "assistant", timestamp: now - 2700000, stopReason: "length",
+          content: [{ type: "thinking", thinking: "length-only thinking body" }],
+        };
+        const quietRow = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        quietRow.updateContent(quietMsg, false);
+        labelsLib.captureWalkerTui({ children: [quietRow] });
+        labelsLib.setStandaloneThinking(quietMsg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const quietLines = quietRow.render(100).map(plainText);
+        check("length stop pure-thinking row is settled and timeless",
+          quietLines.some((l) => l.includes("▸1 thinking")) &&
+            !quietLines.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)) &&
+            !quietLines.some((l) => l.includes("45m")),
+          JSON.stringify(quietLines));
+
+        const timed = {
+          ...msg,
+          durationMs: 45000,
+          content: [
+            { type: "thinking", thinking: "timed truncated thinking" },
+            { type: "text", text: "PARTIAL ANSWER VISIBLE" },
+          ],
+        };
+        const timedRow = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        timedRow.updateContent(timed, false);
+        labelsLib.captureWalkerTui({ children: [timedRow] });
+        labelsLib.setStandaloneThinking(timed, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const timedLines = timedRow.render(100).map(plainText);
+        check("length stop row shows stated duration without spinning",
+          timedLines.some((l) => l.includes("▸1 thinking") && l.includes("45s")) &&
+            !timedLines.some((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(l)),
+          JSON.stringify(timedLines));
+      });
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      columns.restore();
+    }
+  }
+
+  // 125. A mixed row with two hidden thinking runs (thinking -> toolCall ->
+  // thinking -> prose) renders one block in place of BOTH labels, and routes
+  // clicks below the block to Pi's native coordinates.
+  {
+    const labelsLib = await loadLabels();
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const columns = preserveColumns();
+    columns.set(100);
+    const now = 1700000000000;
+    try {
+      await withDateNow(now, async () => {
+        const msg = {
+          role: "assistant", timestamp: now - 3000, stopReason: "toolUse",
+          content: [
+            { type: "thinking", thinking: "FIRST RUN BODY" },
+            { type: "toolCall", id: "multi-mixed-1", name: "bash", arguments: { command: "echo hi" } },
+            { type: "thinking", thinking: "SECOND RUN BODY" },
+            { type: "text", text: "MIXED PROSE VISIBLE" },
+          ],
+        };
+        const row = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        row.updateContent(msg, false);
+        const nativeHits = [];
+        const nativeHandle = row.handleMouse.bind(row);
+        row.handleMouse = (event) => {
+          nativeHits.push(event?.y);
+          return nativeHandle(event);
+        };
+        labelsLib.setActiveTheme(theme);
+        labelsLib.captureWalkerTui({ children: [row] });
+        labelsLib.setStandaloneThinking(msg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const closed = row.render(100).map(plainText);
+        const closedLabelCount = closed.filter((l) => /^\s*▸?\d+ thinking/.test(l)).length;
+        const closedHeader = closed.findIndex((l) => l.startsWith("▸2 thinking"));
+        const closedProse = closed.findIndex((l) => l.includes("MIXED PROSE VISIBLE"));
+        const closedBlankRun = closed.some((l, i) => i > 0 && i < closed.length - 1 &&
+          l.trim() === "" && closed[i - 1].trim() === "" && i > closedHeader && i < closedProse);
+        check("multi-run mixed row replaces both labels with one block",
+          closedLabelCount === 1 && closedHeader >= 0 && closedProse > closedHeader &&
+            closed.filter((l) => l.trim() === "").length <= 2,
+          JSON.stringify(closed));
+        check("mixed multi-run block has no extra blank gap before prose",
+          !closedBlankRun, JSON.stringify(closed));
+
+        nativeHits.length = 0;
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: closedProse, width: 100, height: 40,
+        });
+        // Native prose y for this content is 5; the block splices three lines
+        // into one, so the displayed y is 2 less.
+        check("mixed closed click reaches native prose coordinate",
+          nativeHits.includes(5), JSON.stringify({ nativeHits, closed }));
+
+        nativeHits.length = 0;
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: closedHeader, width: 100, height: 40,
+        });
+        const opened = row.render(100).map(plainText);
+        const openHeader = opened.findIndex((l) => l.startsWith("▾2 thinking"));
+        const openFooter = opened.findIndex((l) => l.startsWith("▴Collapse"));
+        const openProse = opened.findIndex((l) => l.includes("MIXED PROSE VISIBLE"));
+        check("multi-run mixed block opens once above prose",
+          openHeader >= 0 && openFooter > openHeader && openProse > openFooter &&
+            opened.filter((l) => l.includes("FIRST RUN BODY") || l.includes("SECOND RUN BODY")).length === 1,
+          JSON.stringify(opened));
+        nativeHits.length = 0;
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: openProse, width: 100, height: 40,
+        });
+        check("mixed open click below block reaches native prose coordinate",
+          nativeHits.includes(5), JSON.stringify({ nativeHits, opened }));
+      });
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      columns.restore();
+    }
+  }
+
+  // 126. Inline multi-run rows (prose before thinking): clicking either label
+  // opens one preview replacing BOTH labels; expanded clicks translate the
+  // lines below the spliced preview back to native coordinates.
+  {
+    const labelsLib = await loadLabels();
+    const agent = await jiti.import("@earendil-works/pi-coding-agent");
+    const piS = { getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }) };
+    const columns = preserveColumns();
+    columns.set(100);
+    const now = 1700000000000;
+    try {
+      await withDateNow(now, async () => {
+        const msg = {
+          role: "assistant", timestamp: now - 3000, stopReason: "toolUse",
+          content: [
+            { type: "text", text: "LEADING PROSE VISIBLE" },
+            { type: "thinking", thinking: "FIRST INLINE BODY" },
+            { type: "toolCall", id: "multi-inline-1", name: "bash", arguments: { command: "echo hi" } },
+            { type: "thinking", thinking: "SECOND INLINE BODY" },
+            { type: "text", text: "TRAILING PROSE VISIBLE" },
+          ],
+        };
+        const row = new agent.AssistantMessageComponent(
+          undefined, true, undefined, "Thinking...", 1, [],
+        );
+        row.updateContent(msg, false);
+        const nativeHits = [];
+        const nativeHandle = row.handleMouse.bind(row);
+        row.handleMouse = (event) => {
+          nativeHits.push(event?.y);
+          return nativeHandle(event);
+        };
+        labelsLib.setActiveTheme(theme);
+        labelsLib.captureWalkerTui({ children: [row] });
+        labelsLib.setStandaloneThinking(msg, true);
+        labelsLib.reconcileThinkingLabels(piS);
+        const closed = row.render(100).map(plainText);
+        const labels = closed
+          .map((l, i) => (/^\s*▸2 thinking/.test(l) ? i : -1))
+          .filter((i) => i >= 0);
+        const trailingY = closed.findIndex((l) => l.includes("TRAILING PROSE VISIBLE"));
+        check("inline multi-run row keeps both native label lines",
+          labels.length === 2 && trailingY > labels[1],
+          JSON.stringify({ closed, labels, trailingY }));
+
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: labels[1], width: 100, height: 40,
+        });
+        const opened = row.render(100).map(plainText);
+        const preview = opened.findIndex((l) => l.includes("\u258f"));
+        const openedLabels = opened.filter((l) => /^\s*[▸▾▴]?\d+ thinking/.test(l)).length;
+        const openedTrailing = opened.findIndex((l) => l.includes("TRAILING PROSE VISIBLE"));
+        check("clicking second inline label opens one preview for both runs",
+          preview >= 0 && openedLabels === 0 &&
+            !opened.some((l) => l.includes("SECOND INLINE BODY") && l.includes("thinking")) &&
+            openedTrailing > preview,
+          JSON.stringify(opened));
+
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: preview, width: 100, height: 40,
+        });
+        const expanded = row.render(100).map(plainText);
+        const expandedTrailing = expanded.findIndex((l) => l.includes("TRAILING PROSE VISIBLE"));
+        check("expanded inline multi-run row keeps trailing prose",
+          expanded.some((l) => l.includes("FIRST INLINE BODY")) &&
+            expanded.some((l) => l.includes("SECOND INLINE BODY")) &&
+            expandedTrailing > preview,
+          JSON.stringify(expanded));
+        nativeHits.length = 0;
+        row.handleMouse({
+          type: "click", button: "left", x: 2, y: expandedTrailing, width: 100, height: 40,
+        });
+        // Native trailing prose is at y 6; expansion added lines above it.
+        check("expanded inline click below preview reaches native trailing prose",
+          nativeHits.includes(6), JSON.stringify({ nativeHits, expanded, expandedTrailing }));
+      });
+    } finally {
+      labelsLib.setActiveTheme(undefined);
+      columns.restore();
+    }
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

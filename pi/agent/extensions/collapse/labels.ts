@@ -504,14 +504,6 @@ function findLabelLines(
   return found;
 }
 
-/** First label line, for the inline swap (which owns exactly one line). */
-function findLabelLine(
-  lines: string[],
-  label: unknown,
-  pad: number,
-): { index: number; at: number; textAt: number } | undefined {
-  return findLabelLines(lines, label, pad)[0];
-}
 /** Put the run rail in the pad cell of the hidden-thinking line only. Rows
  *  are Pi's `Text` at `outputPad`, so the rail must replace that cell rather
  *  than be prefixed to the label: same width, content still on column 2, and
@@ -594,6 +586,14 @@ function hasProseAfterThinking(message: unknown): boolean {
   return false;
 }
 
+/** A message is settled when Pi assigned any stop reason other than the
+ *  empty/pending marker. `length` is a final stop: the answer was truncated,
+ *  not still streaming. */
+function messageComplete(message: unknown): boolean {
+  const stop = (message as { stopReason?: unknown } | undefined)?.stopReason;
+  return typeof stop === "string" && stop !== "" && stop !== "pending";
+}
+
 /** True when prose comes before a non-blank thinking run: the thinking must
  *  stay below that prose, so a standalone block above the row would lie. */
 function hasProseBeforeThinking(message: unknown): boolean {
@@ -624,8 +624,7 @@ function standaloneInfo(message: unknown, now = Date.now(), row?: object): Stand
   const proseAfter = hasProseAfterThinking(message);
   if (proseAfter && view && view.proseStart === undefined) view.proseStart = now;
   let seen = standaloneSeen.get(message as object);
-  const stop = msg?.stopReason;
-  const complete = typeof stop === "string" && stop !== "" && stop !== "pending" && stop !== "length";
+  const complete = messageComplete(message);
   const live = !complete && !proseAfter;
   if (!seen) {
     seen = { first: start ?? now, streaming: !complete };
@@ -694,53 +693,60 @@ function writeStandaloneLabel(
  *  of Pi's native full-text expansion. */
 const STANDALONE_REGION = Symbol("collapseStandaloneRegion");
 let regionInstalls = new WeakMap<object, { pi: ExtensionAPI; original?: (event: any) => unknown }>();
-function standaloneLabelRegion(row: any): any {
+function standaloneLabelRegions(row: any): any[] {
   const children = row?.contentContainer?.children;
-  if (!Array.isArray(children)) return undefined;
+  if (!Array.isArray(children)) return [];
   const expected = stripAnsi(String(row?.hiddenThinkingLabel ?? "")).trim();
+  const regions: any[] = [];
   for (const child of children) {
     if (!isHiddenThinkingRegion(child)) continue;
     const text = (child as any)?.child;
     if (typeof text?.text !== "string") continue;
     const rendered = stripAnsi(text.text);
-    if (expected && rendered.includes(expected)) return child;
-    if (!managedLabels.has(row) && STANDALONE_THINKING_LABEL.test(rendered)) return child;
+    if (expected && rendered.includes(expected)) {
+      regions.push(child);
+    } else if (!managedLabels.has(row) && STANDALONE_THINKING_LABEL.test(rendered)) {
+      regions.push(child);
+    }
   }
-  return undefined;
+  return regions;
 }
 
 function installStandaloneRegion(row: any, pi: ExtensionAPI): boolean {
   try {
-    const region = standaloneLabelRegion(row);
-    if (!region) return false;
-    const prior = regionInstalls.get(region);
-    if (prior && prior.pi === pi) return false;
-    const original = prior ? prior.original :
-      (typeof region.onMouse === "function" ? region.onMouse : undefined);
-    region.onMouse = (event: any): unknown => {
-      try {
-        if (event?.type === "click" && event?.button === "left" &&
-            rowHasStandaloneLabel(row) &&
-            (standaloneEligible(row, pi) || standaloneInlineApplicable(row, pi))) {
-          const view = standaloneView(row, (row as any)?.lastMessage);
-          view.open = true;
-          view.expanded = false;
-          installRowRail(row, pi);
-          requestRowRender();
-          return { handled: true };
+    let installed = false;
+    for (const region of standaloneLabelRegions(row)) {
+      const prior = regionInstalls.get(region);
+      if (prior && prior.pi === pi) continue;
+      const original = prior ? prior.original :
+        (typeof region.onMouse === "function" ? region.onMouse : undefined);
+      region.onMouse = (event: any): unknown => {
+        try {
+          if (event?.type === "click" && event?.button === "left" &&
+              rowHasStandaloneLabel(row) &&
+              (standaloneEligible(row, pi) || standaloneMixedEligible(row, pi) ||
+                standaloneInlineApplicable(row, pi))) {
+            const view = standaloneView(row, (row as any)?.lastMessage);
+            view.open = true;
+            view.expanded = false;
+            installRowRail(row, pi);
+            requestRowRender();
+            return { handled: true };
+          }
+        } catch {
+          // Fail open to Pi's stock click handler.
         }
-      } catch {
-        // Fail open to Pi's stock click handler.
-      }
-      try {
-        return original ? original(event) : undefined;
-      } catch {
-        return undefined;
-      }
-    };
-    region[STANDALONE_REGION] = pi;
-    regionInstalls.set(region, { pi, original });
-    return true;
+        try {
+          return original ? original(event) : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      region[STANDALONE_REGION] = pi;
+      regionInstalls.set(region, { pi, original });
+      installed = true;
+    }
+    return installed;
   } catch {
     return false;
   }
@@ -1060,25 +1066,28 @@ function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): strin
   return lines;
 }
 
-/** A pure thinking row followed by prose (the streaming answer) still wears
- *  the same block shape: the block lines replace Pi's hidden label line and
- *  the prose lines stay mounted below. */
-interface MixedBlockLayout {
+/** Rendered span shared by the mixed block and the inline label swap. */
+interface BlockLayout {
   lines: string[];
-  /** Displayed y of the header (first block line). */
-  headerY: number;
-  /** Displayed y just past the block (first line after header/preview/footer). */
-  endY: number;
-  /** Extra lines inserted relative to the single native label line. */
+  /** Displayed y of the first replaced/inserted line. */
+  start: number;
+  /** Displayed y just past the inserted lines (open block/footer or preview). */
+  end: number;
+  /** Displayed y minus native y for clicks below the replaced span. */
   delta: number;
+  /** Native label-line y values (closed inline view only). */
+  labels: number[];
 }
 
+/** A thinking row followed by prose still wears the same block shape: the
+ *  block replaces EVERY hidden label of the message, including the spacers
+ *  between multiple thinking runs, and the prose stays mounted below. */
 function standaloneMixedLayout(
   row: any,
   width: number,
   pi: ExtensionAPI,
   renderOrig: () => string[],
-): MixedBlockLayout | undefined {
+): BlockLayout | undefined {
   try {
     if (!standaloneMixedCandidate(row, pi)) return undefined;
     const message = row.lastMessage;
@@ -1088,17 +1097,15 @@ function standaloneMixedLayout(
     const found = findLabelLines(native, row?.hiddenThinkingLabel, pad);
     if (found.length === 0) return undefined;
     const first = found[0]!.index;
+    const last = found[found.length - 1]!.index;
     const block = standaloneBlockLines(row, message, width, pi, false);
     if (!block || block.length === 0) return undefined;
-    const skip = new Set(found.map((line) => line.index));
-    const before = native.slice(0, first);
-    const after = native.slice(first + 1).filter((_, i) => !skip.has(first + 1 + i));
-    const lines = [...before, ...block, ...after];
     return {
-      lines,
-      headerY: first,
-      endY: first + block.length,
-      delta: lines.length - native.length,
+      lines: [...native.slice(0, first), ...block, ...native.slice(last + 1)],
+      start: first,
+      end: first + block.length,
+      delta: block.length - (last - first + 1),
+      labels: [],
     };
   } catch {
     return undefined;
@@ -1163,7 +1170,7 @@ function standaloneInlineRender(
   width: number,
   pi: ExtensionAPI,
   renderOrig: () => string[],
-): { lines: string[]; start: number; end: number } | undefined {
+): BlockLayout | undefined {
   try {
     if (!standaloneInlineApplicable(row, pi)) return undefined;
     const message = (row as { lastMessage?: unknown }).lastMessage as {
@@ -1177,14 +1184,19 @@ function standaloneInlineRender(
       writeStandaloneLabel(row, message, width, pad, Date.now(), pi);
     }
     const lines = railLines(renderOrig(), row, pi);
-    const found = findLabelLine(lines, row?.hiddenThinkingLabel, pad);
-    if (!found) return undefined;
-    if (!view.open) return { lines, start: found.index, end: found.index + 1 };
+    const found = findLabelLines(lines, row?.hiddenThinkingLabel, pad);
+    if (found.length === 0) return undefined;
+    const first = found[0]!.index;
+    const last = found[found.length - 1]!.index;
+    const labels = found.map((line) => line.index);
+    if (!view.open) {
+      return { lines, start: first, end: first + 1, delta: 0, labels };
+    }
     const text = extractThinkingText(message);
     if (!text) return undefined;
     const theme = activeTheme() ?? plainTheme;
-    const streaming = (row as { isStreaming?: unknown }).isStreaming === true ||
-      message.stopReason == null || message.stopReason === "pending";
+    const streaming = !messageComplete(message) ||
+      (row as { isStreaming?: unknown }).isStreaming === true;
     let swap: readonly string[];
     if (view.expanded) {
       view.markdown ??= {};
@@ -1199,17 +1211,19 @@ function standaloneInlineRender(
       );
       swap = preview.render(width);
     }
-    // Preserve OSC 133 zone markers carried by the label line (a message
-    // whose last block is thinking carries its zone end on that line).
-    const original = lines[found.index] ?? "";
-    const { leading, trailing } = oscMarkers(original);
+    // Preserve OSC 133 zone markers carried by the label lines (a message
+    // whose last block is thinking carries its zone end on the last line).
+    const leading = oscMarkers(lines[first] ?? "").leading;
+    const trailing = oscMarkers(lines[last] ?? "").trailing;
     const replacement = [...swap];
     if (leading && replacement.length > 0) replacement[0] = leading + replacement[0];
     if (trailing && replacement.length > 0) replacement[replacement.length - 1] += trailing;
     return {
-      lines: [...lines.slice(0, found.index), ...replacement, ...lines.slice(found.index + 1)],
-      start: found.index,
-      end: found.index + replacement.length,
+      lines: [...lines.slice(0, first), ...replacement, ...lines.slice(last + 1)],
+      start: first,
+      end: first + replacement.length,
+      delta: replacement.length - (last - first + 1),
+      labels: [],
     };
   } catch {
     return undefined;
@@ -1301,22 +1315,26 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
           return handle(event);
         }
         const width = typeof event.width === "number" ? event.width : (currentColumns() ?? 80);
+        const translateBelow = (layout: BlockLayout, y: number): unknown =>
+          layout.delta !== 0
+            ? handle({ ...(event as Record<string, unknown>), y: y - layout.delta })
+            : handle(event);
         if (!standaloneCandidate(row, pi)) {
           const mixed = standaloneMixedLayout(row, width, pi, () => orig(width));
           if (mixed) {
             const y = typeof event.y === "number" ? event.y : -1;
             const view = standaloneView(row, (row as any)?.lastMessage);
-            const headerY = mixed.headerY;
-            const footerY = mixed.endY - 1;
+            const headerY = mixed.start;
+            const footerY = mixed.end - 1;
             if (!view.open) {
+              if (y < headerY) return { handled: true };
               if (y === headerY) {
                 view.open = true;
                 view.expanded = false;
                 requestRowRender();
                 return { handled: true };
               }
-              if (y < headerY) return { handled: true };
-              return handle(event);
+              return y >= mixed.end ? translateBelow(mixed, y) : handle(event);
             }
             if (y === headerY || y === footerY) {
               view.open = false;
@@ -1329,22 +1347,24 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
               requestRowRender();
               return { handled: true };
             }
-            if (y >= mixed.endY) {
-              return mixed.delta !== 0
-                ? handle({ ...(event as Record<string, unknown>), y: y - mixed.delta })
-                : handle(event);
-            }
+            if (y >= mixed.end) return translateBelow(mixed, y);
             return { handled: true };
           }
           const inline = standaloneInlineRender(row, width, pi, () => orig(width));
           if (!inline) return handle(event);
           const y = typeof event.y === "number" ? event.y : -1;
-          if (y >= inline.start && y < inline.end) {
-            const view = standaloneView(row, (row as any)?.lastMessage);
-            if (!view.open) {
+          const view = standaloneView(row, (row as any)?.lastMessage);
+          if (!view.open) {
+            if (inline.labels.includes(y)) {
               view.open = true;
               view.expanded = false;
-            } else if (!view.expanded) {
+              requestRowRender();
+              return { handled: true };
+            }
+            return y >= inline.end ? translateBelow(inline, y) : handle(event);
+          }
+          if (y >= inline.start && y < inline.end) {
+            if (!view.expanded) {
               view.expanded = true;
             } else {
               view.open = false;
@@ -1355,11 +1375,7 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
           }
           // Lines below an expanded inline preview are shifted by the splice
           // delta; translate back to Pi's native child coordinates.
-          const delta = inline.end - inline.start - 1;
-          if (delta > 0 && y >= inline.end) {
-            return handle({ ...(event as Record<string, unknown>), y: y - delta });
-          }
-          return handle(event);
+          return y >= inline.end ? translateBelow(inline, y) : handle(event);
         }
         const lines = standaloneLines(row, width, pi);
         if (!lines) return handle(event);
