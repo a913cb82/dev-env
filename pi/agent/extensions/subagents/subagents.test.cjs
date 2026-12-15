@@ -1900,6 +1900,7 @@ function check(name, cond, extra) {
 	events.applyChildEvent(rec, state, { type: "agent_settled", continue: true });
 	check("settle with continue parks idle", rec.status === "idle" && rec.activity === "finishing", `${rec.status} / ${rec.activity}`);
 	events.applyChildEvent(rec, state, { type: "agent_start" });
+	check("agent_start clears stale execution text", rec.latestText === undefined, String(rec.latestText));
 	events.applyChildEvent(rec, state, { type: "agent_end", messages: [] });
 	events.applyChildEvent(rec, state, { type: "agent_settled", context: { pendingMessages: [{ text: "go on" }] } });
 	check("settle with queued messages parks idle", rec.status === "idle", rec.status);
@@ -2243,6 +2244,25 @@ function check(name, cond, extra) {
 	await spawn.resumeSubagent(finishedRow, "focus on tests", baseCtx());
 	polled = await waitRecord(spawnAgentDir, rec1.runId, (r) => r.status === "completed" && r.executionId !== finishedExec);
 	check("finished child resumes as a new execution", polled && polled.executionId !== finishedExec && polled.status === "completed", polled && `${polled.status} ${polled.executionId === finishedExec}`);
+
+	// A resumed run that dies before agent_start must still look like a fresh
+	// execution: previous delivery claims cannot hide its failure.
+	const resumeFailDir = path.join(sandbox, "resume-fail");
+	fs.mkdirSync(resumeFailDir, { recursive: true });
+	const resumeFailCtx = { ...baseCtx(), agentDir: resumeFailDir };
+	const resumeFailRec = await spawn.startSubagent({ task: "rf", name: "rf" }, resumeFailCtx);
+	const resumeFailDone = await waitRecord(resumeFailDir, resumeFailRec.runId, (r) => r.status === "completed" && r.pid === undefined);
+	registry.markRecordResultState(resumeFailDir, resumeFailDone, "resultsDelivered");
+	const resumeFailClaimed = registry.readRecords(resumeFailDir).find((r) => r.runId === resumeFailRec.runId);
+	const resumeFailExec = resumeFailClaimed?.executionId;
+	await withEnv({ FAKE_MODE: "exit-on-prompt" }, async () => {
+		await spawn.resumeSubagent(resumeFailClaimed, "again", resumeFailCtx);
+		const resumeFailed = await waitRecord(resumeFailDir, resumeFailRec.runId, (r) => r.status === "failed" && r.executionId !== resumeFailExec);
+		check("failed resume gets a fresh execution and delivery claim",
+			resumeFailed?.status === "failed" && resumeFailed.executionId !== resumeFailExec && resumeFailed.resultsDelivered !== true && resumeFailed.latestText === undefined && resumeFailed.finishedAt !== resumeFailDone.finishedAt,
+			JSON.stringify({ status: resumeFailed?.status, exec: resumeFailed?.executionId, delivered: resumeFailed?.resultsDelivered, text: resumeFailed?.latestText, error: resumeFailed?.error }));
+		check("failed resume reports the crash exit", /exited with code 2/.test(resumeFailed?.error ?? ""), resumeFailed?.error);
+	});
 
 	// followUp mode to a running child: accepted, queued behind current work.
 	// The child stays held on turn 1 via its turn gate until we release it.

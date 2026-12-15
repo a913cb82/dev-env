@@ -792,6 +792,16 @@ export async function resumeSubagent(
 			...current,
 			status: queued ? "queued" : "starting",
 			activity: queued ? "waiting for a concurrency slot" : "starting",
+			// Fresh execution identity and no stale result/process state: a boot
+			// failure before agent_start must still read as a new, undelivered run.
+			executionId: randomUUID(),
+			resultsDelivered: false,
+			pid: undefined,
+			pidStartTime: undefined,
+			error: undefined,
+			finishedAt: undefined,
+			currentTool: undefined,
+			latestText: undefined,
 			updatedAt: now,
 		});
 	});
