@@ -5,9 +5,10 @@ import {
 	getMarkdownTheme,
 	type ExtensionAPI,
 	type SessionEntry,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { currentDepth, loadSettings, THINKING_LEVEL_VALUES } from "./config.ts";
 import { computeFlush, restoreCostFloor, type AttributedUsage, type CostFloor } from "./cost.ts";
 import {
@@ -21,7 +22,6 @@ import {
 	forwardTargetForFailed,
 	getCachedRecords,
 	hideUncollectedRow,
-	isInterrupting,
 	isProcessAlive,
 	isTerminalStatus,
 	listFooterDismissed,
@@ -50,7 +50,6 @@ import {
 	killPidTree,
 	reapOwnedIfDrained,
 	resumeSubagent,
-	sendSubagentMessage,
 	startSubagent,
 	terminateOwnedSubagents,
 } from "./spawn-agent.ts";
@@ -65,6 +64,12 @@ interface RuntimeState {
 	settings: SubagentSettings;
 	projectTrusted: boolean;
 }
+
+interface MeshUi {
+	notify?: (message: string, type?: "error" | "warning" | "info") => void;
+}
+
+type DirectMeshMode = Exclude<SubagentMessageMode, "interrupt">;
 
 const SpawnAgentSchema = Type.Object({
 	task: Type.String({ description: "Task to delegate" }),
@@ -121,15 +126,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	// tool listing does not expose. Without collapse, tools register unchanged.
 	// Extension load order is not guaranteed, so a definition registered before
 	// collapse appeared is retried at session_start, when every extension is up.
-	const pendingCollapse: any[] = [];
-	const registerTool = (definition: any) => {
+	type RegisteredTool = ToolDefinition<TSchema, unknown>;
+	const pendingCollapse: RegisteredTool[] = [];
+	const registerTool = <TParams extends TSchema, TDetails = unknown>(definition: ToolDefinition<TParams, TDetails>): void => {
 		const wrap = (globalThis as Record<string, any>).__collapseWrapTool;
 		if (typeof wrap === "function") {
 			pi.registerTool(wrap(definition));
 			return;
 		}
 		pi.registerTool(definition);
-		pendingCollapse.push(definition);
+		pendingCollapse.push(definition as unknown as RegisteredTool);
 	};
 	const drainPendingCollapse = () => {
 		if (pendingCollapse.length === 0) return;
@@ -166,7 +172,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	 * Real pi drops queued steer/follow-up text when the abort lands, so every
 	 * arrival waits for the aborted settle and then injects in arrival order.
 	 * Interrupts themselves are stored as steer (the fresh turn). */
-	const pendingMeshAfterAbort: Array<{ from: string; mode: SubagentMessageMode; text: string }> = [];
+	const pendingMeshAfterAbort: Array<{ from: string; mode: DirectMeshMode; text: string }> = [];
 	let ownInterruptPending = false;
 	/** Subagent sessions hold inbound mesh text until their first agent_start:
 	 * injecting during session_start would start a turn before the parent's
@@ -253,7 +259,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			clearMeshOffline(getAgentDir(), runtime.runId);
 		} catch { /* the marker is best effort */ }
 	};
-	const noteMeshBindOutcome = (lastError: unknown, ui?: { notify?: (message: string, type?: string) => void }) => {
+	const noteMeshBindOutcome = (lastError: unknown, ui?: MeshUi) => {
 		if (meshServer) {
 			recordMeshBindSuccess();
 			return;
@@ -265,7 +271,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			ui?.notify?.(`Subagent mesh offline (${lastError instanceof Error ? lastError.message : String(lastError)}): this session cannot receive tree messages.`, "error");
 		} catch { /* notification is best effort */ }
 	};
-	const ensureMeshBound = async (ui?: { notify?: (message: string, type?: string) => void }) => {
+	const ensureMeshBound = async (ui?: MeshUi) => {
 		if (!runtime || shuttingDown) return;
 		const agentDir = getAgentDir();
 		// A stale handle (server object set, socket file gone - killed racing
@@ -315,10 +321,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	 * an idle session start a turn; while busy the host queues the message and
 	 * applies it at the current boundary (steer after the tool call, follow-up
 	 * at settle), so nothing waits for our own flush. */
-	const injectMeshNow = async (from: string, mode: SubagentMessageMode, text: string) => {
+	const injectMeshNow = async (from: string, mode: DirectMeshMode, text: string) => {
 		try {
 			await pi.sendMessage(
-				{ content: `[${senderName(from)}] ${text}` },
+				{ customType: "subagent-message", content: `[${senderName(from)}] ${text}`, display: false },
 				{ triggerTurn: true, deliverAs: mode },
 			);
 		} catch {
@@ -978,7 +984,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 						onUiRequest: resumeCtx.hasUI && resumeCtx.ui ? makeUiHandler(resumeCtx.ui) : undefined,
 						onSettled: trackChild,
 					},
-					"steer",
 					{ claimReloadMarker: true },
 				);
 			} catch (error) {
@@ -1042,10 +1047,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// self-report, so cancelling here would murder work the wake chain
 		// was built to save. Reload marks + restarts everything below; any
 		// other teardown of a live (or root) session still cancels the tree.
+		const shutdownRuntime = runtime;
 		const ownId = process.env.PI_SUBAGENT_RUN_ID;
-		const own = ownId ? readRecords(agentDir).find((candidate) => candidate.runId === runtime.runId) : undefined;
+		const own = ownId ? readRecords(agentDir).find((candidate) => candidate.runId === shutdownRuntime.runId) : undefined;
 		const spareLiveTree = (event as { reason?: string } | undefined)?.reason !== "reload" && !!own && isTerminalStatus(own.status);
-		const records = descendantsOf(getCachedRecords(agentDir), runtime.runId);
+		const records = descendantsOf(getCachedRecords(agentDir), shutdownRuntime.runId);
 		const byId = new Map(records.map((record) => [record.runId, record]));
 		// Ancestors of non-terminal runs are still needed as their pipes/monitor
 		// hosts, even when those ancestors already settled (terminal).
@@ -1053,8 +1059,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		if (spareLiveTree) {
 			for (const record of records) {
 				if (isTerminalStatus(record.status)) continue;
-				let ancestorId = record.parentRunId;
-				while (ancestorId && ancestorId !== runtime.runId && !neededAncestors.has(ancestorId)) {
+				let ancestorId: string | undefined = record.parentRunId;
+				while (ancestorId && ancestorId !== shutdownRuntime.runId && !neededAncestors.has(ancestorId)) {
 					neededAncestors.add(ancestorId);
 					ancestorId = byId.get(ancestorId)?.parentRunId;
 				}

@@ -39,6 +39,7 @@ interface TranscriptMessage {
 
 export interface SettleEventLike {
 	outcome?: unknown;
+	continue?: boolean;
 	context?: {
 		pendingMessages?: unknown;
 		contextMessages?: TranscriptMessage[] | unknown;

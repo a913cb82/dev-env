@@ -1332,6 +1332,7 @@ function check(name, cond, extra) {
 		const busySteer = parkSends.find((s) => String(s.message.content).includes("parked hello"));
 		check("busy mesh steer queues as steer", busySteer?.options?.deliverAs === "steer", JSON.stringify(busySteer?.options));
 		check("busy mesh steer can trigger a turn", busySteer?.options?.triggerTurn === true, JSON.stringify(busySteer?.options));
+		check("injected mesh message has custom type and display", busySteer?.message?.customType === "subagent-message" && busySteer?.message?.display === false, JSON.stringify(busySteer?.message));
 		const followFrame = `${JSON.stringify({ v: 1, type: "followUp", from: "park-sender", to: "park-me", id: "park-probe-follow", seq: 2, payload: { text: "busy follow" } })}\n`;
 		await sendParkFrame(followFrame);
 		check("busy mesh followUp injects immediately", await until(() => parkSends.some((s) => String(s.message.content).includes("busy follow"))), JSON.stringify(parkSends.length));
@@ -3293,6 +3294,17 @@ function check(name, cond, extra) {
 			fs.writeFileSync(path.join(agentDir, "subagents", "runs", "m2.reloadInterrupted"), "corrupt{");
 			check("corrupt reload marker reads as absent", registry.readReloadInterrupted(agentDir, "m2") === undefined);
 			check("corrupt reload marker file is removed", !fs.existsSync(path.join(agentDir, "subagents", "runs", "m2.reloadInterrupted")));
+			// Claiming a reload resume without its marker must refuse without mutating the record.
+			registry.saveRecord(agentDir, mk("claim-missing", "p", { rootRunId: "p", status: "completed", name: "claim-missing" }));
+			const claimRecord = registry.readRecords(agentDir).find((r) => r.runId === "claim-missing");
+			let claimError = "";
+			try {
+				await spawn.resumeSubagent(claimRecord, "wake", { agentDir, signal: new AbortController().signal }, { claimReloadMarker: true });
+			} catch (error) {
+				claimError = String(error && error.message || error);
+			}
+			const claimAfter = registry.readRecords(agentDir).find((r) => r.runId === "claim-missing");
+			check("claiming a reload resume without a marker is refused", /no longer awaiting resume/i.test(claimError) && claimAfter?.status === "completed", JSON.stringify({ claimError, status: claimAfter?.status }));
 		}
 	} finally {
 		if (rlPrevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

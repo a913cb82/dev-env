@@ -131,7 +131,7 @@ export class SubagentStatusWidget implements Component {
 		// by (direct-child family, depth) for a readable top-down tree.
 		// Families and siblings both sort by creation time (oldest first);
 		// names break ties.
-		const familyRoot = (record) => {
+		const familyRoot = (record: AgentRecord): string => {
 			let node = record;
 			const seen = new Set([node.runId]);
 			for (;;) {
