@@ -172,12 +172,11 @@ export function loadSettings(options: {
 	const flagDepth = options.depthFlag === undefined ? undefined : depth(Number(options.depthFlag), "--subagent-depth");
 	const maxDepthFlagOverride = flagDepth !== undefined ||
 		(inheritedDepth !== undefined && env.PI_SUBAGENT_DEPTH_FLAG_OVERRIDE === "1");
-	// A flag overrides file configuration throughout its subtree. Without one,
-	// explicit file limits may tighten inheritance, but built-in defaults may not.
-	// Only the top-level root controls the tree budget (default 2, overridable
-	// per spawn, flag, or settings file). A non-root session inherits its
-	// budget: settings files along the way can neither raise nor lower it.
-	// CLI flags still tighten - the human operator's escape hatch.
+	// A flag overrides file configuration throughout its subtree. Only the
+	// top-level root controls the tree budget (default 2, overridable per
+	// spawn, flag, or settings file). A non-root session inherits its budget:
+	// settings files along the way can neither raise nor lower it. CLI flags
+	// still tighten - the human operator's escape hatch.
 	const configuredDepth = inheritedDepth !== undefined && !maxDepthFlagOverride
 		? inheritedDepth
 		: (flagDepth ??

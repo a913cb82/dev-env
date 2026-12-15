@@ -165,7 +165,7 @@ All fields are optional. Defaults are `maxDepth: 2` and `maxConcurrency: 4`.
 - `hideUncollectedAfterMinutes` (default `10`) — hide uncollected terminal rows once terminal that long. Display only: no record, audit, or sidecar changes, and explicit check targets bypass the hiding.
 - `maxTurns` (default `0`, disabled) / `graceTurns` (default `5`) — backstop against stuck runaways. Every assistant turn in a child process counts (steered follow-ups included; resumes start fresh). At `maxTurns` the run gets one wrap-up steer; past `maxTurns` + `graceTurns` it is cancelled like an explicit cancel.
 
-The `--subagent-depth N` Pi flag overrides configured depth for the tree; descendants inherit that override rather than reapplying file limits. Without a flag override, explicit global or trusted-project depth settings may tighten the inherited limit. Built-in defaults never tighten an inherited limit. An explicit descendant `--subagent-depth N` may also tighten the limit and overrides file limits for its subtree. No descendant can raise an inherited limit.
+The `--subagent-depth N` Pi flag overrides configured depth for the tree; descendants inherit that override rather than reapplying file limits. File settings (global or trusted-project) apply only at the root; a descendant ignores them, so they can neither raise nor lower its inherited limit. An explicit descendant `--subagent-depth N` may tighten the limit and overrides file limits for its subtree. No descendant can raise an inherited limit.
 
 ## Footer
 
