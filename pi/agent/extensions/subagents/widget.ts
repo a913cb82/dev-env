@@ -160,7 +160,7 @@ export class SubagentStatusWidget implements Component {
 		// Compact box-drawing tree: roots bare, children on ├─/└─ branches,
 		// deeper levels guided by │ only where a sibling follows below.
 		// Rows arrive parent-first and family-grouped with siblings ordered
-		// by name, so branch positions are deterministic.
+		// by start time then name, so branch positions are deterministic.
 		const byId = new Map(rows.map((record) => [record.runId, record]));
 		const isRoot = (record: AgentRecord) =>
 			record.parentRunId === this.currentRunId || !byId.has(record.parentRunId);
@@ -236,11 +236,11 @@ export class SubagentStatusWidget implements Component {
 		clearInterval(this.timer);
 		if (this.progress.asserted) {
 			try {
-			this.tui.terminal?.setProgress(false);
-		} catch {
-			// Best effort.
-		}
-		this.progress.asserted = false;
+				this.tui.terminal?.setProgress(false);
+			} catch {
+				// Best effort.
+			}
+			this.progress.asserted = false;
 		}
 	}
 }

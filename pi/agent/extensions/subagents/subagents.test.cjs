@@ -418,9 +418,13 @@ function check(name, cond, extra) {
 		version: 1, runId: "partial", parentRunId: "root", rootRunId: "root", sessionId: "partial",
 		name: "partial", task: "t", cwd: "/tmp", depth: 1, status: "completed", startedAt: now, updatedAt: now,
 	}));
+	fs.writeFileSync(path.join(agentDir2, "subagents", "runs", "badpid.json"), JSON.stringify({
+		...mk("badpid", "root"), pid: "123",
+	}));
 	const all = registry.readRecords(agentDir2);
 	check("malformed record skipped", all.length === 4, all.length);
 	check("partial record without model/usage skipped", !all.some((r) => r.runId === "partial"), all.map((r) => r.runId).join(","));
+	check("record with a non-numeric pid skipped", !all.some((r) => r.runId === "badpid"), all.map((r) => r.runId).join(","));
 	// Corrupt cycles must not hang tree walks.
 	const cycleDir = path.join(sandbox, "cycle-agent");
 	registry.saveRecord(cycleDir, mk("cy-root", "cy-a", { rootRunId: "cy-root", status: "failed" }));
@@ -1881,6 +1885,12 @@ function check(name, cond, extra) {
 		},
 	});
 	check("numeric direct cost is counted", badUsage.usage.cost === 0.5 && badUsage.usage.input === 2, JSON.stringify(badUsage.usage));
+	const modelBefore = badUsage.model;
+	events.applyChildEvent(badUsage, { finalText: "" }, {
+		type: "message_end",
+		message: { role: "assistant", content: [], model: "m2", stopReason: "stop" },
+	});
+	check("model update requires a provider", badUsage.model === modelBefore, badUsage.model);
 	check("agent_end keeps the working status", rec.status === "thinking" && rec.activity === "finishing", `${rec.status} / ${rec.activity}`);
 	// No idle flash on the way to terminal: settling lands straight from
 	// working. Genuine between-turns parking is marked at agent_settled,

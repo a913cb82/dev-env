@@ -47,7 +47,7 @@ export interface SettleEventLike {
 }
 
 function num(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 /** Extract completion state from a settle event: outcome maps to status, the
@@ -76,7 +76,7 @@ export function summarizeSettleEvent(event: SettleEventLike): SettleSummary {
 					usage.cacheWrite += num(turn.cacheWrite);
 					usage.totalTokens += num(turn.totalTokens);
 					const cost = turn.cost;
-					usage.cost += typeof cost === "number" ? cost : num((cost as { total?: unknown } | null)?.total);
+					usage.cost += num(typeof cost === "number" ? cost : (cost as { total?: unknown } | null)?.total);
 				}
 			}
 		}

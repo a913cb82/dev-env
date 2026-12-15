@@ -477,6 +477,12 @@ function isRecord(value: unknown): value is AgentRecord {
 		typeof item.maxDepth === "number" &&
 		typeof item.status === "string" &&
 		isUsageSummary(item.usage) &&
+		(item.pid === undefined || (typeof item.pid === "number" && Number.isInteger(item.pid) && item.pid > 0)) &&
+		(item.tools === undefined || (Array.isArray(item.tools) && item.tools.every((tool) => typeof tool === "string"))) &&
+		(item.resultsDelivered === undefined || typeof item.resultsDelivered === "boolean") &&
+		(item.executionId === undefined || typeof item.executionId === "string") &&
+		(item.adoptedFrom === undefined || typeof item.adoptedFrom === "string") &&
+		(item.sessionFile === undefined || typeof item.sessionFile === "string") &&
 		typeof item.startedAt === "string" &&
 		typeof item.updatedAt === "string"
 	);
@@ -885,19 +891,22 @@ export function pruneRecords(agentDir: string, options: PruneOptions = {}): Prun
 		for (const name of entries) {
 			if (name === `${prefix.slice(0, -1)}.json` || (name.startsWith(prefix) && isPrunableSidecar(name))) {
 				removeFile(name);
-			liveJson.delete(name.slice(0, -5));
-		}
+				liveJson.delete(name.slice(0, -5));
+			}
 		}
 	}
 	// Orphan sweep: sidecars whose record JSON is absent (crash leftovers).
+	// Sanitized ids never contain dots, so the dot-delimited layout is unambiguous.
+	const ownerOfSidecar = (name: string): string => {
+		for (const suffix of [".resultsDelivered", ".pending.json", ".messages.json"]) {
+			if (name.endsWith(suffix)) return name.slice(0, -suffix.length);
+		}
+		if (name.includes(".footerDismissed.")) return name.slice(0, name.lastIndexOf(".footerDismissed.")).split(".")[0]!;
+		return name.split(".")[0]!;
+	};
 	for (const name of entries) {
 		if (!isPrunableSidecar(name)) continue;
-		const owner = name.endsWith(".resultsDelivered") || name.endsWith(".pending.json") || name.endsWith(".messages.json")
-			? name.split(".").slice(0, -2).join(".")
-			: name.includes(".footerDismissed.")
-				? name.slice(0, name.lastIndexOf(".footerDismissed.")).split(".").slice(0, -1).join(".")
-				: name.split(".").slice(0, -1).join(".");
-		if (!liveJson.has(owner)) removeFile(name);
+		if (!liveJson.has(ownerOfSidecar(name))) removeFile(name);
 	}
 	if (doomedAll.length > 0 || mutated) bumpGeneration(agentDir);
 	const retained = candidates.length + undelivered.length - doomedAll.length;

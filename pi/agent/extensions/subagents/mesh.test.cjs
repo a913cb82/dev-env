@@ -49,6 +49,7 @@ const until = async (seen) => {
 (async () => {
 	const mesh = await jiti.import(path.join(HERE, "mesh.ts"));
 
+	check("sanitizeRunId produces one filename token", mesh.sanitizeRunId("a.b/c:d") === "a_b_c_d", mesh.sanitizeRunId("a.b/c:d"));
 	const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-test-"));
 	const socketDir = path.join(sandbox, "sockets");
 	const allowAll = () => true;

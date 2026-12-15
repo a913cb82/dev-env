@@ -109,7 +109,9 @@ export function applyChildEvent(record: AgentRecord, state: ParsedChildState, ev
 					state.finalText = text;
 					record.latestText = boundedTail(text);
 				}
-				if (typeof event.message.model === "string") record.model = `${event.message.provider}/${event.message.model}`;
+				if (typeof event.message.model === "string" && typeof event.message.provider === "string") {
+					record.model = `${event.message.provider}/${event.message.model}`;
+				}
 				state.stopReason = event.message.stopReason;
 				state.errorMessage = event.message.errorMessage;
 				record.activity = "thinking";

@@ -101,7 +101,7 @@ export type SubagentMessageMode = "steer" | "followUp" | "interrupt";
 
 /** One filename-safe token shared by registry sidecars, audit logs, and mesh sockets. */
 export function sanitizeRunId(runId: string): string {
-	return runId.replace(/[^a-zA-Z0-9._-]/g, "_");
+	return runId.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 export function isUsageSummary(value: unknown): value is UsageSummary {

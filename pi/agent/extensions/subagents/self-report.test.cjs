@@ -123,6 +123,11 @@ function assistantMessage(text, msgUsage) {
 	check("error maps to failed", self.summarizeSettleEvent({ outcome: "error", context: { contextMessages: [] } }).status === "failed");
 	check("missing text falls back", self.summarizeSettleEvent({ outcome: "completed", context: { contextMessages: [{ role: "user", content: [] }] } }).finalText === "(no output)");
 	check("malformed event survives", self.summarizeSettleEvent({}).status === "completed" && self.summarizeSettleEvent({}).usage.input === 0);
+	const badUsage = self.summarizeSettleEvent({
+		outcome: "completed",
+		context: { contextMessages: [assistantMessage("bad", { input: -5, output: NaN, cacheRead: Infinity, cacheWrite: -1, totalTokens: "x", cost: -2 })] },
+	});
+	check("negative or nonfinite usage is ignored", Object.values(badUsage.usage).every((value) => value === 0), JSON.stringify(badUsage.usage));
 
 	// --- finalizeOwnRun: upsert own completion, keep pid for liveness ---
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "self-report-"));
