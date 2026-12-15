@@ -175,31 +175,61 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	const pendingStartMesh: Array<{ from: string; mode: SubagentMessageMode; text: string }> = [];
 	let meshServer: MeshServer | undefined;
 	let meshWarned = false;
+	interface MeshBindResult { error?: unknown; aborted?: boolean }
+	// One bind in flight per runtime: concurrent startup/tool executes must
+	// share it, otherwise a second startMeshServer unlinks the first socket.
+	let meshBindInFlight: { runtime: RuntimeState; promise: Promise<MeshBindResult> } | undefined;
 	// Bind with retries: a resumed session can race its own dying predecessor
 	// for the socket name, and a reload may never re-fire session_start at all.
 	// Without this socket no tree message can reach this session, so every
 	// tool execute ensures it (lazy path, extension scope so tools can call it).
-	const bindMeshServer = async (): Promise<unknown> => {
-		if (!runtime || shuttingDown || meshServer) return undefined;
-		const agentDir = getAgentDir();
-		let lastError: unknown;
-		for (let attempt = 0; attempt < 3 && !meshServer; attempt++) {
-			if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
-			try {
-				meshServer = await startMeshServer({
-					socketDir: meshSocketDir(agentDir),
-					runId: runtime.runId,
-					maxLineChars: runtime.settings.rpcMaxLineChars,
-					isKnownRunId: (id) =>
-						id === runtime!.rootRunId ||
-						getCachedRecords(agentDir).some((record) => record.runId === id && record.rootRunId === runtime!.rootRunId),
-					onMessage: handleMeshMessage,
-				});
-			} catch (error) {
-				lastError = error;
+	const bindMeshServer = (agentDir: string): Promise<MeshBindResult> => {
+		if (!runtime || shuttingDown || meshServer) return Promise.resolve({});
+		const targetRuntime = runtime;
+		if (meshBindInFlight?.runtime === targetRuntime) return meshBindInFlight.promise;
+		const socketDir = meshSocketDir(agentDir);
+		const runId = targetRuntime.runId;
+		const rootRunId = targetRuntime.rootRunId;
+		const maxLineChars = targetRuntime.settings.rpcMaxLineChars;
+		const bind = async (): Promise<MeshBindResult> => {
+			let lastError: unknown;
+			for (let attempt = 0; attempt < 3; attempt++) {
+				if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+				if (shuttingDown || runtime !== targetRuntime) return { aborted: true };
+				try {
+					const server = await startMeshServer({
+						socketDir,
+						runId,
+						maxLineChars,
+						isKnownRunId: (id) =>
+							id === rootRunId ||
+							getCachedRecords(agentDir).some((record) => record.runId === id && record.rootRunId === rootRunId),
+						onMessage: handleMeshMessage,
+					});
+					// Shutdown or another session_start raced the bind: close the
+					// loser instead of leaving an orphaned listener/socket behind.
+					if (shuttingDown || runtime !== targetRuntime) {
+						try { await server.close(); } catch { /* already gone */ }
+						return { aborted: true };
+					}
+					meshServer = server;
+					return {};
+				} catch (error) {
+					lastError = error;
+				}
 			}
-		}
-		return lastError;
+			if (shuttingDown || runtime !== targetRuntime) return { aborted: true };
+			return { error: lastError };
+		};
+		const entry: { runtime: RuntimeState; promise: Promise<MeshBindResult> } = {
+			runtime: targetRuntime,
+			promise: Promise.resolve({}),
+		};
+		entry.promise = bind().finally(() => {
+			if (meshBindInFlight === entry) meshBindInFlight = undefined;
+		});
+		meshBindInFlight = entry;
+		return entry.promise;
 	};
 	// Consecutive failed mesh binds + executes to skip before retrying.
 	// Count-based (freeze-immune): under sustained load each tool execute
@@ -237,13 +267,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	};
 	const ensureMeshBound = async (ui?: { notify?: (message: string, type?: string) => void }) => {
 		if (!runtime || shuttingDown) return;
+		const agentDir = getAgentDir();
 		// A stale handle (server object set, socket file gone - killed racing
 		// predecessor, external unlink) must rebind, not early-return deaf.
-		if (meshServer) {
+		const stale = meshServer;
+		if (stale) {
 			try {
-				if (!existsSync(meshSocketPath(meshSocketDir(getAgentDir()), runtime.runId))) {
-					try { await meshServer.close(); } catch { /* already gone */ }
-					meshServer = undefined;
+				if (!existsSync(meshSocketPath(meshSocketDir(agentDir), runtime.runId))) {
+					try { await stale.close(); } catch { /* already gone */ }
+					if (meshServer === stale) meshServer = undefined;
 				}
 			} catch { /* on doubt keep the existing handle */ }
 		}
@@ -252,7 +284,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			meshBindCooldown--;
 			return;
 		}
-		noteMeshBindOutcome(await bindMeshServer(), ui);
+		const outcome = await bindMeshServer(agentDir);
+		if (!outcome.aborted) noteMeshBindOutcome(outcome.error, ui);
 	};
 	const deliveredResults = new Set<string>();
 	const notifiedResults = new Set<string>();
@@ -664,17 +697,24 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// Capture the directory synchronously: async continuations below may
 		// run after the host has moved on (tests multiplex several sessions).
 		const meshAgentDir = getAgentDir();
+		const startRuntime = runtime;
+		const meshRunId = runtime.runId;
 		void (async () => {
 		try {
-			if (meshServer) {
-				try { await meshServer.close(); } catch { /* replaced */ }
-				meshServer = undefined;
+			const previous = meshServer;
+			if (previous) {
+				try { await previous.close(); } catch { /* replaced */ }
+				if (meshServer === previous) meshServer = undefined;
 			}
+			if (shuttingDown || runtime !== startRuntime) return;
 			meshBindCooldown = 0;
-			noteMeshBindOutcome(await bindMeshServer(), ctx.hasUI ? ctx.ui : undefined);
+			const outcome = await bindMeshServer(meshAgentDir);
+			if (outcome.aborted || shuttingDown || runtime !== startRuntime) return;
+			noteMeshBindOutcome(outcome.error, ctx.hasUI ? ctx.ui : undefined);
 		} catch {
-			meshServer = undefined;
+			if (runtime === startRuntime) meshServer = undefined;
 		}
+		if (shuttingDown || runtime !== startRuntime) return;
 		// Stale socket sweep: files no live run claims and nothing listens
 		// on are unlinked (senders would otherwise pay wait timeouts on
 		// dead names). Runs after the bind so this session's own fresh
@@ -685,7 +725,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					.filter((record) => !isTerminalStatus(record.status))
 					.map((record) => `${sanitizeRunId(record.runId)}.sock`),
 			);
-			liveNames.add(`${sanitizeRunId(runtime!.runId)}.sock`);
+			liveNames.add(`${sanitizeRunId(meshRunId)}.sock`);
 			await sweepStaleSockets(meshSocketDir(meshAgentDir), (file) => liveNames.has(file));
 		} catch {
 		// Sweep is hygiene; a failure must not break startup.

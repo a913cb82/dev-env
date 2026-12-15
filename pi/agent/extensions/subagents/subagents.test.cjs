@@ -1416,6 +1416,30 @@ function check(name, cond, extra) {
 		const startupSend = startupSends.find((s) => String(s.message.content).includes("startup hello"));
 		check("startup mesh steer flushes as steer", startupSend?.options?.deliverAs === "steer" && startupSend?.options?.triggerTurn === true, JSON.stringify(startupSend?.options));
 		await startupHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
+		// Shutdown racing the asynchronous bind must close the late server, not
+		// leave an orphan socket owned by a dead session.
+		const raceDir = path.join(sandbox, "bind-race-agent");
+		fs.mkdirSync(raceDir, { recursive: true });
+		const savedRaceRun = process.env.PI_SUBAGENT_RUN_ID;
+		const savedRaceRoot = process.env.PI_SUBAGENT_ROOT_ID;
+		const savedRaceDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_SUBAGENT_RUN_ID = "race-me";
+		process.env.PI_SUBAGENT_ROOT_ID = "race-root";
+		process.env.PI_CODING_AGENT_DIR = raceDir;
+		registry.saveRecord(raceDir, meshMk("race-me", "race-root", { rootRunId: "race-root", name: "race-me", status: "running" }));
+		const raceHandlers = new Map();
+		subagentsExtension({ ...checkPi, on: (event, handler) => raceHandlers.set(event, handler), registerTool: () => {}, sendMessage: async () => {} });
+		raceHandlers.get("session_start")({}, { sessionManager: { getSessionId: () => "race-me" }, cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false, isIdle: () => true });
+		await raceHandlers.get("session_shutdown")({ reason: "quit" }, { mode: "rpc" });
+		const raceSockPath = mesh.meshSocketPath(mesh.meshSocketDir(raceDir), "race-me");
+		await new Promise((resolveRace) => setTimeout(resolveRace, 20));
+		check("shutdown during mesh bind leaves no orphan socket", !fs.existsSync(raceSockPath), raceSockPath);
+		if (savedRaceRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+		else process.env.PI_SUBAGENT_RUN_ID = savedRaceRun;
+		if (savedRaceRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;
+		else process.env.PI_SUBAGENT_ROOT_ID = savedRaceRoot;
+		if (savedRaceDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedRaceDir;
 		if (savedStartupRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
 		else process.env.PI_SUBAGENT_RUN_ID = savedStartupRun;
 		if (savedStartupRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_ID;

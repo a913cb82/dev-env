@@ -81,6 +81,18 @@ const until = async (seen) => {
 		offlineThrew = true;
 	}
 	check("deliver rejects when the peer stays offline", offlineThrew);
+	// A frame that is too large can never succeed; do not wait for the peer.
+	const oversizeAbort = new AbortController();
+	const oversizeTimer = setTimeout(() => oversizeAbort.abort(), 20);
+	let oversizeError = "";
+	try {
+		await mesh.deliverMeshMessage({ socketDir, toRunId: "run-gone", fromRunId: "run-aaa", type: "steer", text: "x".repeat(200), maxLineChars: 100, waitMs: 5000, signal: oversizeAbort.signal });
+	} catch (error) {
+		oversizeError = String(error && error.message || error);
+	} finally {
+		clearTimeout(oversizeTimer);
+	}
+	check("oversized frame fails without waiting for the peer", /character limit/i.test(oversizeError), oversizeError);
 
 	// --- back-to-back frames stay separate and ordered (per-sender FIFO) ---
 	receivedB.length = 0;

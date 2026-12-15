@@ -9,6 +9,11 @@ export const MESH_PROTOCOL_VERSION = 1;
 export const DEFAULT_MESH_MAX_LINE_CHARS = 64 * 1024 * 1024;
 export const DEFAULT_MESH_ACK_TIMEOUT_MS = 5000;
 
+/** The peer socket is absent or refused a connection; retrying may help. */
+export class MeshOfflineError extends Error {
+	readonly code = "MESH_OFFLINE";
+}
+
 export type MeshMessageType = "steer" | "followUp" | "interrupt" | "settled";
 
 export interface MeshEnvelope {
@@ -134,6 +139,7 @@ export function waitForMeshSocket(socketDir: string, runId: string, options: Mes
 	const socketPath = meshSocketPath(socketDir, runId);
 	return new Promise<void>((resolve, reject) => {
 		let finished = false;
+		let probe: Socket | undefined;
 		let onAbort: (() => void) | undefined;
 		const finish = (error?: Error) => {
 			if (finished) return;
@@ -141,15 +147,21 @@ export function waitForMeshSocket(socketDir: string, runId: string, options: Mes
 			clearTimeout(timer);
 			clearInterval(poller);
 			if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+			if (probe) {
+				try { probe.destroy(); } catch { /* already gone */ }
+				probe = undefined;
+			}
 			if (error) reject(error);
 			else resolve();
 		};
 		const timer = setTimeout(() => finish(new Error(`timed out waiting for subagent "${runId}" socket`)), timeoutMs);
 		const tryConnect = () => {
-			if (finished) return;
+			if (finished || probe) return;
 			const socket = createConnection(socketPath);
-			socket.on("connect", () => { socket.destroy(); finish(); });
-			socket.on("error", () => { socket.destroy(); });
+			probe = socket;
+			const clearProbe = () => { if (probe === socket) probe = undefined; };
+			socket.on("connect", () => { socket.destroy(); clearProbe(); finish(); });
+			socket.on("error", () => { socket.destroy(); clearProbe(); });
 		};
 		const poller = setInterval(tryConnect, intervalMs);
 		if (options.signal) {
@@ -358,8 +370,10 @@ export async function deliverMeshMessage(options: MeshDeliverOptions): Promise<v
 	try {
 		await send();
 		return;
-	} catch {
-		// The target may be starting: wait for its socket, then retry once.
+	} catch (error) {
+		// Only an absent/refused peer can appear later. A rejected frame or a
+		// peer refusal must surface immediately instead of waiting out the timeout.
+		if (!(error instanceof MeshOfflineError)) throw error;
 	}
 	await waitForMeshSocket(options.socketDir, options.toRunId, { timeoutMs: options.waitMs ?? 5000, signal: options.signal });
 	await send();
@@ -439,7 +453,7 @@ export function sendMeshMessage(options: MeshSendOptions): Promise<void> {
 				} catch {
 					// Already gone or replaced.
 				}
-				finish(new Error(`subagent "${options.toRunId}" is offline`));
+				finish(new MeshOfflineError(`subagent "${options.toRunId}" is offline`));
 			} else {
 				finish(error);
 			}
