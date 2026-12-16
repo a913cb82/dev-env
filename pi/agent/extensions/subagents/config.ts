@@ -5,7 +5,7 @@ import type { SubagentSettings } from "./types.ts";
 
 export const DEFAULT_SETTINGS: SubagentSettings = {
 	maxDepth: 2,
-	maxConcurrency: 4,
+	maxConcurrency: 10,
 	rpcMaxLineChars: 64 * 1024 * 1024,
 	rpcRequestTimeoutMs: 15_000,
 	rpcStartupTimeoutMs: 30_000,

@@ -153,7 +153,7 @@ Global settings live at `~/.pi/agent/subagents.json`. A trusted project's `<conf
 }
 ```
 
-All fields are optional. Defaults are `maxDepth: 2` and `maxConcurrency: 4`.
+All fields are optional. Defaults are `maxDepth: 2` and `maxConcurrency: 10`.
 
 - `defaultModel` — fallback model for spawns that omit `model`.
 - `defaultThinking` — fallback thinking level for spawns that omit `thinking`.

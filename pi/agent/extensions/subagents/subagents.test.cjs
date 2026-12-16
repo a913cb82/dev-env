@@ -282,7 +282,7 @@ function check(name, cond, extra) {
 	}
 	fs.writeFileSync(path.join(agentDir, "subagents.json"), JSON.stringify({ rpcMaxLineChars: 12345 }));
 	check("defaults maxDepth=2", s.maxDepth === 2, s.maxDepth);
-	check("defaults maxConcurrency=4", s.maxConcurrency === 4, s.maxConcurrency);
+	check("defaults maxConcurrency=10", s.maxConcurrency === 10, s.maxConcurrency);
 
 	// Model the effective limit exported by each spawn, without forwarding flags.
 	const depthOptions = { agentDir, cwd: sandbox, projectTrusted: false };
