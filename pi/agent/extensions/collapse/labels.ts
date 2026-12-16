@@ -812,12 +812,12 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
     if (isRowLiveHosted(row)) return;
     const message = row.lastMessage;
     if (message?.role !== "assistant") return;
-    const thinking = extractThinkingText(message);
-    if (!thinking) return;
     const pad = liveOutputPad(pi);
     const cached = rowColumns.get(row);
     if (cached && cached.cols === cols && cached.pad === pad && cached.message === message &&
         cached.label === row.hiddenThinkingLabel) return;
+    const thinking = extractThinkingText(message);
+    if (!thinking) return;
     // A standalone or still-streaming thinking wears the `N thinking` block
     // label; the preview belongs inside an opened run and must not replace
     // the block on a resize render.

@@ -82,6 +82,8 @@ export { captureWalkerTui, reconcileStreamingLabel, reconcileThinkingLabels, res
  *  driver calls it directly instead of reimplementing the order. */
 export { collapseTick };
 import {
+  hasProseAfterThinking,
+  hasThinkingText,
   planToolRuns,
   branchToolIds,
   sessionContextEntries,
@@ -120,6 +122,8 @@ import {
   traceRuns,
   traceSummary,
   timingStatus,
+  liveStateEpoch,
+  registerLiveWake,
 } from "./trace.js";
 export { armHistoryPhase };
 
@@ -129,9 +133,11 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 121;
+const COLLAPSE_REVISION = 122;
 
 
+/** Slow breather cadence while no run/standalone row is live. */
+const BREATHE_IDLE_MS = 1000;
 const WRAP_SLOT = "__collapseWrapTool";
 const POLL_SLOT = "__collapsePollTick";
 const BREATHE_SLOT = "__collapseBreatheTick";
@@ -140,7 +146,7 @@ const BREATHE_SLOT = "__collapseBreatheTick";
 let newestActivation = 0;
 // Test surface: the shared wheel clock (quantum + wall-clock frame) and the
 // repaint tick that drives live rows while they run.
-export { BREATHE_MS, breatheFrame, breatheTick };
+export { BREATHE_MS, BREATHE_IDLE_MS, breatheFrame, breatheTick };
 
 /** Keep the label renderer on the live TUI theme. ctx.ui.theme is a getter;
  *  storing the provider means a later theme switch is picked up without
@@ -163,7 +169,11 @@ function noteTheme(ctx: any): void {
 let breatheTicks = 0;
 let breatheFallbacks = 0;
 let breatheLastError = "";
+let cachedLiveEpoch = -1;
+let cachedLiveRuns: number[] = [];
 function liveRunIds(): number[] {
+  const epoch = liveStateEpoch();
+  if (epoch === cachedLiveEpoch) return cachedLiveRuns;
   const runs = new Set<number>();
   for (const entry of traceEntries.values()) {
     // An open row still belongs to a live run: its header wheel and elapsed
@@ -176,16 +186,18 @@ function liveRunIds(): number[] {
   // A streaming thinking keeps its run active even when every tool settled:
   // the header's all-inclusive clock must keep ticking.
   for (const runId of liveThinkingRunIds()) runs.add(runId);
-  return [...runs];
+  cachedLiveEpoch = epoch;
+  cachedLiveRuns = [...runs];
+  return cachedLiveRuns;
 }
-function breatheTick(pi: ExtensionAPI): void {
+function breatheTick(pi: ExtensionAPI): boolean {
   try {
-    if (!isHiddenThinking(pi)) return;
+    if (!isHiddenThinking(pi)) return false;
     // Standalone thinking blocks have no run id. Repaint them on the same
     // cadence so their wheel and elapsed clock stay live.
-    pokeStandaloneRows();
+    const standaloneLive = pokeStandaloneRows();
     const runs = liveRunIds();
-    if (runs.length === 0) return;
+    if (runs.length === 0) return standaloneLive;
     breatheTicks++;
     let poked = 0;
     for (const runId of runs) {
@@ -200,9 +212,11 @@ function breatheTick(pi: ExtensionAPI): void {
       pokeAllCollapse();
       breatheFallbacks++;
     }
+    return true;
   } catch (error) {
     // Cosmetic only; never break the loop. Surfaced via /collapse.
     breatheLastError = error instanceof Error ? error.message : String(error);
+    return false;
   }
 }
 function breatheStatus(): string {
@@ -410,7 +424,8 @@ export default function (pi: ExtensionAPI) {
   // activation's state.
   let ownWrapSlot: ((definition: any) => any) | undefined;
   let ownPollTimer: ReturnType<typeof setInterval> | undefined;
-  let ownBreatheTimer: ReturnType<typeof setInterval> | undefined;
+  let ownBreatheTimer: ReturnType<typeof setTimeout> | undefined;
+  let ownBreatheActive = false;
   const cwd = process.cwd();
   // A newer activation replaces the shared poll/diagnostic state; an older
   // activation's shutdown must leave this fresh state alone.
@@ -495,7 +510,7 @@ export default function (pi: ExtensionAPI) {
         delete g[POLL_SLOT];
       }
       if (ownBreatheTimer !== undefined && (g[BREATHE_SLOT] as { timer?: unknown } | undefined)?.timer === ownBreatheTimer) {
-        clearInterval(ownBreatheTimer);
+        clearTimeout(ownBreatheTimer);
         delete g[BREATHE_SLOT];
       }
       cancelScheduledWrappingPass(pi);
@@ -505,6 +520,7 @@ export default function (pi: ExtensionAPI) {
     ownWrapSlot = undefined;
     ownPollTimer = undefined;
     ownBreatheTimer = undefined;
+    ownBreatheActive = false;
     if (activation === newestActivation) {
       const reason = (event as { reason?: unknown } | undefined)?.reason;
       if (typeof reason === "string" && reason !== "quit") armHistoryPhase(`shutdown:${reason}`);
@@ -517,6 +533,7 @@ export default function (pi: ExtensionAPI) {
       collapseFullPassesLeft = 0;
       clearPendingHistory();
       setThemeProvider(undefined);
+      registerLiveWake(undefined);
       clearCollapsePokes();
       clearWrappedToolNames();
     }
@@ -545,25 +562,53 @@ export default function (pi: ExtensionAPI) {
     // Timers unavailable: renders still follow the setting, minus live pokes.
   }
 
-  // Breathing rail: slow pulse for live rows only. Same slot discipline as
-  // the visibility poller; unref'd so it never holds the process open.
+  // Breathing rail: 80ms pulse while live work exists, slow timeout while
+  // idle (most of a session). Live mutations wake it through bumpRun; events
+  // that create standalone thinking wake it directly. Same slot discipline
+  // as the visibility poller; unref'd so it never holds the process open.
+  const scheduleBreathe = (delay: number): void => {
+    try {
+      if (ownBreatheTimer !== undefined) clearTimeout(ownBreatheTimer);
+    } catch {
+      // Ignore a stale handle.
+    }
+    try {
+      if (activation !== newestActivation) return;
+      const g = globalThis as Record<string, unknown>;
+      const timer = setTimeout(() => {
+        if ((g[BREATHE_SLOT] as { timer?: unknown } | undefined)?.timer !== timer) return;
+        let active = false;
+        try {
+          active = breatheTick(pi);
+        } catch {
+          active = false;
+        }
+        scheduleBreathe(active ? BREATHE_MS : BREATHE_IDLE_MS);
+      }, delay);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      ownBreatheTimer = timer;
+      ownBreatheActive = delay <= BREATHE_MS;
+      g[BREATHE_SLOT] = { timer, tick: () => breatheTick(pi) };
+    } catch {
+      ownBreatheTimer = undefined;
+      ownBreatheActive = false;
+      // Timers unavailable: live rows keep the first breathe color.
+    }
+  };
+  const wakeBreathe = (): void => {
+    if (ownBreatheTimer === undefined || ownBreatheActive) return;
+    if (activation !== newestActivation) return;
+    scheduleBreathe(BREATHE_MS);
+  };
   try {
     const g = globalThis as Record<string, unknown>;
     const prev = g[BREATHE_SLOT];
-    if (typeof prev === "object" && prev !== null) clearInterval((prev as { timer: unknown }).timer as any);
-    const timer = setInterval(() => {
-      if ((g[BREATHE_SLOT] as { timer?: unknown } | undefined)?.timer !== timer) {
-        clearInterval(timer);
-        return;
-      }
-      breatheTick(pi);
-    }, BREATHE_MS);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    ownBreatheTimer = timer;
-    g[BREATHE_SLOT] = { timer, tick: () => breatheTick(pi) };
+    if (typeof prev === "object" && prev !== null) clearTimeout((prev as { timer: unknown }).timer as any);
   } catch {
-    // Timers unavailable: live rows keep the first breathe color.
+    // Host without globals.
   }
+  scheduleBreathe(BREATHE_IDLE_MS);
+  if (activation === newestActivation) registerLiveWake(wakeBreathe);
 
   // Backfill from history: the newest text-bearing turn may predate this
   // extension load (or the latest turns may be encrypted), so scan the
@@ -681,6 +726,7 @@ export default function (pi: ExtensionAPI) {
     // own update, and scheduling a full tree walk per token was the most
     // expensive thing the extension did while a model streamed.
     reconcileStreamingLabel(pi, message);
+    if (hasThinkingText(message) && !hasProseAfterThinking(message)) wakeBreathe();
   });
   pi.on("message_end", (_event, ctx) => {
     noteTheme(ctx);
@@ -700,6 +746,7 @@ export default function (pi: ExtensionAPI) {
     reconcileRows();
     // A tool row owned by the trace needs its wrap before the first paint.
     scheduleWrappingPass(pi);
+    wakeBreathe();
   });
   pi.on("turn_end", (_event, ctx) => {
     noteTheme(ctx);

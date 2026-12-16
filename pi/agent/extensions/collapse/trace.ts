@@ -26,8 +26,6 @@ export interface CollapseSlots extends CollapseState {
   collapseTraceId?: string;
   /** Theme the cached view was built with; a theme switch rebuilds it. */
   collapseTraceTheme?: unknown;
-  /** Style fingerprint of that theme (Pi's theme Proxy identity is stable). */
-  collapseTraceThemeKey?: string;
 }
 
 /** One entry in a same-turn tool trace. The entry doubles as the stock
@@ -240,6 +238,30 @@ export function runRevision(runId: number): number {
 }
 export function bumpRun(runId: number): void {
   runRevisions.set(runId, (runRevisions.get(runId) ?? 0) + 1);
+  liveStateVersion++;
+  try {
+    liveWakeHook?.();
+  } catch {
+    // Wake is an optimization only; never break a render.
+  }
+}
+type LiveWakeHook = () => void;
+let liveWakeHook: LiveWakeHook | undefined;
+/** Register the breather wake hook. A live row mutation bumps a run, which
+ *  wakes an idle breather back to the 80ms cadence without polling. */
+export function registerLiveWake(hook: LiveWakeHook | undefined): void {
+  liveWakeHook = hook;
+}
+
+/** Monotonic version of anything that can change `liveRunIds()` (live tool
+ *  rows or live thinking runs). The 80ms breather caches its scan by this
+ *  version, so an idle transcript is not walked 12.5 times a second. */
+let liveStateVersion = 0;
+export function liveStateEpoch(): number {
+  return liveStateVersion;
+}
+export function bumpLiveState(): void {
+  liveStateVersion++;
 }
 
 /** Cached tool-derived facts for one run, keyed by its revision. The frame
@@ -304,6 +326,7 @@ export function resetTraceState(): void {
   traceHistoryPhase = false;
   runRevisions.clear();
   runSummaryCache.clear();
+  liveStateVersion++;
 }
 
 /** Run-level header: every run rests closed (one header line), live or

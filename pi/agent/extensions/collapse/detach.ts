@@ -21,7 +21,7 @@ import { extractThinkingRuns, extractThinkingText, hasProseAfterThinking, hasPro
 import { isDetachEnabled, isHiddenThinking } from "./settings.js";
 import { clearPartialDetachedRow, findStreamingRow, hasVisibleProse, isCollapseManagedLabel, isThinkingRow, restoreThinkingLabel, setPartialDetachedRow, setRowLiveHosted, setStandaloneThinking, walkerTui } from "./labels.js";
 import { isHiddenThinkingRegion, isSpacerLike } from "./tree.js";
-import { bumpRun, registerRunClose, registerRunRemap, traceEntries, tracePokeOwner, traceRuns, isTurnCurrent, isRunOpen, joinRunId, plannedRunFor } from "./trace.js";
+import { bumpLiveState, bumpRun, registerRunClose, registerRunRemap, traceEntries, tracePokeOwner, traceRuns, isTurnCurrent, isRunOpen, joinRunId, plannedRunFor } from "./trace.js";
 
 /** Full thinking texts by trace run id for the replacement rows (a run can
  *  host several thinking-only messages; each keeps its own preview row).
@@ -248,6 +248,7 @@ export function resetDetachState(): void {
   lastSessionManager = undefined;
   lastDetachDiag = "no pass yet";
   lastDetachError = undefined;
+  bumpLiveState();
 }
 
 /** Drop state for runs that no longer exist in the current branch. Called
@@ -271,6 +272,7 @@ export function pruneDetachState(validRunIds: ReadonlySet<number>): void {
     for (const [token, hit] of [...liveItemByToken]) {
       if (!validRunIds.has(hit.runId)) liveItemByToken.delete(token);
     }
+    bumpLiveState();
   } catch {
     // Cosmetic only: a stale entry can never crash a render.
   }
@@ -910,6 +912,9 @@ interface DetachIndex {
   ordered: OrderedItem[];
   toolPos: Map<string, number>;
   nextTool: (ToolRef | undefined)[];
+  /** Prefix count of visible/boundary entries, built lazily on the first
+   *  segment check instead of scanning ranges for every thinking row. */
+  boundaryPrefix?: number[];
 }
 
 /** Whether an entry message is visible to the user: a run boundary.
@@ -934,26 +939,27 @@ function buildDetachIndex(tui: unknown, sessionManager: unknown): DetachIndex {
   const entryList = entriesOf(sessionManager);
   const byMessage = new Map<unknown, { id?: string }>();
   const entryIndex = new Map<unknown, number>();
-  entryList.forEach((entry, index) => {
-    if (entry && typeof entry === "object" && "message" in entry) {
-      const message = (entry as { message?: unknown }).message;
+  // toolCall id -> entry index of the message carrying it, for the segment
+  // gate below. One pass over the entry list (it can be thousands long).
+  const toolEntryIdx = new Map<string, number>();
+  for (let index = 0; index < entryList.length; index++) {
+    const entry = entryList[index];
+    if (!entry || typeof entry !== "object") continue;
+    let message: unknown;
+    if ("message" in entry) {
+      message = (entry as { message?: unknown }).message;
       byMessage.set(message, entry as { id?: string });
       if (!entryIndex.has(message)) entryIndex.set(message, index);
     }
-  });
-  // toolCall id -> entry index of the message carrying it, for the segment
-  // gate below.
-  const toolEntryIdx = new Map<string, number>();
-  entryList.forEach((entry, index) => {
-    const content = (entry as { message?: { content?: unknown } })?.message?.content;
-    if (!Array.isArray(content)) return;
+    const content = (message as { content?: unknown } | undefined)?.content;
+    if (!Array.isArray(content)) continue;
     for (const block of content) {
       const id = (block as { type?: unknown; id?: unknown })?.type === "toolCall"
         ? (block as { id?: unknown }).id
         : undefined;
       if (typeof id === "string") toolEntryIdx.set(id, index);
     }
-  });
+  }
   const ordered: OrderedItem[] = [];
   // Mounted tool positions: the live segment gate (tree order decides while
   // entries are still landing). Entry order covers the rest.
@@ -972,9 +978,22 @@ function buildDetachIndex(tui: unknown, sessionManager: unknown): DetachIndex {
   return { entryList, byMessage, entryIndex, toolEntryIdx, ordered, toolPos, nextTool };
 }
 
-/** Does this row paint prose BEFORE its first non-blank thinking run?
- *  Pi renders content in order, so a thinking after prose must not attach
- *  backward across that prose into the block above it. */
+/** Prefix count of transcript entries that split a segment (visible
+ *  messages and visible custom rows). Built once per pass on first use. */
+function boundaryPrefix(index: DetachIndex): number[] {
+  if (index.boundaryPrefix) return index.boundaryPrefix;
+  const prefix = new Array<number>(index.entryList.length + 1);
+  let count = 0;
+  for (let i = 0; i < index.entryList.length; i++) {
+    prefix[i] = count;
+    const entry = index.entryList[i] as { message?: unknown } | undefined;
+    if (isEntryVisible(entry?.message) || isCustomEntryVisible(entry)) count++;
+  }
+  prefix[index.entryList.length] = count;
+  index.boundaryPrefix = prefix;
+  return prefix;
+}
+
 /** Segment gate: a thinking attaches only within its own visible segment —
  *  never across a user message, agent prose, or visible custom block.
  *  Mounted tree order and entry order EACH veto: trees hold the live rows
@@ -1000,10 +1019,8 @@ function segmentClear(index: DetachIndex, thinkIdx: number, thinkMsg: unknown, t
   if (!forward && hasProseBeforeThinking(thinkMsg)) return false;
   if (ti !== undefined && ci !== undefined) {
     const lo = Math.min(ti, ci), hi = Math.max(ti, ci);
-    for (let k = lo + 1; k < hi; k++) {
-      if (isEntryVisible((index.entryList[k] as { message?: unknown } | undefined)?.message) ||
-        isCustomEntryVisible(index.entryList[k])) return false;
-    }
+    const prefix = boundaryPrefix(index);
+    if (prefix[hi]! - prefix[lo + 1]! > 0) return false;
   }
   return true;
 }
@@ -1081,14 +1098,24 @@ export function detachPass(
     }
     const sm = sessionManager ?? lastSessionManager;
     const index = buildDetachIndex(tui, sm);
-    // Last rendered entry (insertion order) for the walk-blind fallback.
-    // Computed once per pass, not once per homeless thinking row.
-    let newestEntry: { runId: number; toolCallId: string } | undefined;
-    for (const [id, entry] of traceEntries) newestEntry = { runId: entry.runId, toolCallId: id };
     const { ordered, byMessage, nextTool } = index;
     walkedTotal = ordered.length;
-    walkedThinking = ordered.filter((o) => o.kind === "thinking").length;
-    walkedTools = ordered.filter((o) => o.kind === "tool").length;
+    for (const item of ordered) {
+      if (item.kind === "thinking") walkedThinking++;
+      else if (item.kind === "tool") walkedTools++;
+    }
+    // Last rendered entry (insertion order) for the walk-blind fallback.
+    // Computed lazily: most passes never need it, and the registry can be
+    // long.
+    let newestEntry: { runId: number; toolCallId: string } | undefined;
+    let newestEntryReady = false;
+    const getNewestEntry = (): { runId: number; toolCallId: string } | undefined => {
+      if (!newestEntryReady) {
+        newestEntryReady = true;
+        for (const [id, entry] of traceEntries) newestEntry = { runId: entry.runId, toolCallId: id };
+      }
+      return newestEntry;
+    };
     let prev: { runId: number; toolCallId: string } | undefined;
     for (let i = 0; i < ordered.length; i++) {
       const item = ordered[i];
@@ -1162,7 +1189,8 @@ export function detachPass(
           // recently rendered tool is the turn's own while its turn is
           // open. Same guard — a stale newest means the tools are still
           // coming, so defer. Same segment gate.
-          runId = tryTool(newestEntry && isTurnCurrent(newestEntry.runId) ? newestEntry : undefined);
+          const newest = getNewestEntry();
+          runId = tryTool(newest && isTurnCurrent(newest.runId) ? newest : undefined);
         }
       }
       const overrides = (row as { thinkingVisibilityOverrides?: unknown })

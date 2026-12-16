@@ -7649,6 +7649,216 @@ function clickFirstRow(comp) {
       lineMod.quietText(theme, "note"));
   }
 
+  // 133. Non-owner trace members render nothing, so their per-frame sync and
+  // cached renderCall must not sample the theme (fingerprint) at all.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piE = createMockPi();
+    factory(piE);
+    // Start in live phase so the two tools share one run (one owner + one
+    // empty non-owner member).
+    mod.resetTraceState();
+    mod.resetLabelsState?.();
+    try {
+      let themeCalls = 0;
+      const spyTheme = {
+        ...theme,
+        fg: (color, text) => { themeCalls++; return theme.fg(color, text); },
+        bg: (color, text) => { themeCalls++; return theme.bg(color, text); },
+        style: (text, opts) => { themeCalls++; return theme.style(text, opts); },
+        bold: (text) => { themeCalls++; return theme.bold(text); },
+        italic: (text) => { themeCalls++; return theme.italic(text); },
+      };
+      const read = piE.tools.get("read");
+      const bash = piE.tools.get("bash");
+      const mkCtx = (toolCallId, args, state) => ({
+        args, toolCallId, invalidate: () => {}, lastComponent: undefined, state,
+        cwd: "/repo", executionStarted: true, argsComplete: true, isPartial: false,
+        expanded: false, showImages: true, isError: false,
+      });
+      const readArgs = { path: "/tmp/owner.txt" };
+      const readCtx = mkCtx("eff-owner", readArgs, {});
+      const owner = read.renderCall(readArgs, spyTheme, readCtx);
+      owner.render(80);
+      const bashArgs = { command: "echo member" };
+      const bashCtx = mkCtx("eff-member", bashArgs, {});
+      themeCalls = 0;
+      const member = bash.renderCall(bashArgs, spyTheme, bashCtx);
+      check("non-owner renderCall does not sample theme",
+        themeCalls === 0, String(themeCalls));
+      themeCalls = 0;
+      member.render(80);
+      check("non-owner render does not sample theme",
+        themeCalls === 0, String(themeCalls));
+      themeCalls = 0;
+      bash.renderCall(bashArgs, spyTheme, bashCtx);
+      check("cached non-owner renderCall does not sample theme",
+        themeCalls === 0, String(themeCalls));
+    } finally {
+      piE.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
+  }
+
+  // 134. Idle breathe ticks must not rescan every trace entry; a real state
+  // change (a new live tool) invalidates the cached liveness set.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piB = createMockPi();
+    factory(piB);
+    try {
+      mod.resetTraceState();
+      mod.resetLabelsState?.();
+      let entryReads = 0;
+      const raw = {
+        id: "idle-entry", runId: 1, toolName: "bash", original: {}, args: {},
+        rowOpen: false, expanded: false, isError: false, isPartial: false,
+        executionStarted: true, argsComplete: true, hasResult: true,
+        turnSeq: 0, history: true,
+      };
+      const proxy = new Proxy(raw, {
+        get(target, prop, receiver) {
+          if (prop === "isError" || prop === "isPartial" || prop === "history" ||
+              prop === "argsComplete" || prop === "hasResult") entryReads++;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      mod.traceEntries.set("idle-entry", proxy);
+      mod.breatheTick(piB);
+      const firstReads = entryReads;
+      entryReads = 0;
+      mod.breatheTick(piB);
+      check("idle breathe tick reuses cached liveness",
+        firstReads > 0 && entryReads === 0, `${firstReads} -> ${entryReads}`);
+      const bash = piB.tools.get("bash");
+      const args = { command: "sleep 1" };
+      const ctx = {
+        args, toolCallId: "breathe-cache-live", invalidate: () => {},
+        lastComponent: undefined, state: {}, cwd: "/repo", executionStarted: true,
+        argsComplete: true, isPartial: true, expanded: false, showImages: true, isError: false,
+      };
+      bash.renderCall(args, theme, ctx);
+      entryReads = 0;
+      mod.breatheTick(piB);
+      check("live tool transition invalidates liveness cache",
+        entryReads > 0, String(entryReads));
+    } finally {
+      piB.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
+  }
+
+  // 135. Detach indexing reads each session entry once per pass and does not
+  // scan the trace registry for a fallback newest entry when there are no
+  // thinking rows to place.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piD = createMockPi();
+    factory(piD);
+    try {
+      mod.resetTraceState();
+      mod.resetDetachState?.();
+      mod.resetLabelsState?.();
+      mod.captureWalkerTui?.({ children: [] });
+      const rawEntries = Array.from({ length: 30 }, () => ({
+        type: "message", message: { role: "user", content: [] },
+      }));
+      let elementReads = 0;
+      const entries = new Proxy(rawEntries, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) elementReads++;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const sm = { getEntries: () => entries };
+      let runIdReads = 0;
+      const entryProxy = new Proxy({
+        id: "detach-idle", runId: 1, toolName: "bash", original: {}, args: {},
+        rowOpen: false, expanded: false, isError: false, isPartial: false,
+        executionStarted: true, argsComplete: true, hasResult: true,
+        turnSeq: 0, history: true,
+      }, {
+        get(target, prop, receiver) {
+          if (prop === "runId") runIdReads++;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      mod.traceEntries.set("detach-idle", entryProxy);
+      mod.detachPass(piD, sm);
+      check("detach index reads each session entry once",
+        elementReads <= rawEntries.length, `${elementReads} reads for ${rawEntries.length} entries`);
+      check("detach skips newestEntry scan when no thinking rows exist",
+        runIdReads === 0, String(runIdReads));
+    } finally {
+      piD.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+    }
+  }
+
+  // 136. The 80ms breather only runs while live work exists; an idle
+  // transcript sleeps on a slow timeout and wakes immediately on live work.
+  {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const scheduled = [];
+    globalThis.setTimeout = (fn, delay) => {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      scheduled.push(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      if (handle && typeof handle === "object") handle.cleared = true;
+    };
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piT = createMockPi();
+    let activated = false;
+    try {
+      factory(piT);
+      activated = true;
+      mod.resetTraceState();
+      mod.resetLabelsState?.();
+      const initial = scheduled.at(-1);
+      check("idle breather starts on the slow cadence",
+        !!initial && initial.delay === mod.BREATHE_IDLE_MS &&
+          mod.BREATHE_IDLE_MS > mod.BREATHE_MS,
+        JSON.stringify({ initial: initial?.delay, idle: mod.BREATHE_IDLE_MS, fast: mod.BREATHE_MS }));
+      if (initial) initial.fn();
+      const idleNext = scheduled.at(-1);
+      check("idle breather keeps sleeping slowly",
+        !!idleNext && idleNext.delay === mod.BREATHE_IDLE_MS,
+        String(idleNext?.delay));
+      const bash = piT.tools.get("bash");
+      const args = { command: "sleep 1" };
+      const state = {};
+      const ctx = {
+        args, toolCallId: "breathe-adaptive", invalidate: () => {},
+        lastComponent: undefined, state, cwd: "/repo", executionStarted: true,
+        argsComplete: true, isPartial: true, expanded: false, showImages: true, isError: false,
+      };
+      bash.renderCall(args, theme, ctx);
+      const wake = scheduled.at(-1);
+      check("live tool wakes the breather promptly",
+        !!wake && wake.delay === mod.BREATHE_MS, String(wake?.delay));
+      if (wake) wake.fn();
+      const liveNext = scheduled.at(-1);
+      check("live breather switches to the 80ms cadence",
+        !!liveNext && liveNext.delay === mod.BREATHE_MS,
+        String(liveNext?.delay));
+      bash.renderResult({ content: [{ type: "text", text: "done" }] },
+        { expanded: false, isPartial: false }, theme, { ...ctx, isPartial: false });
+      if (liveNext) liveNext.fn();
+      const settled = scheduled.at(-1);
+      check("settled breather returns to the slow cadence",
+        !!settled && settled.delay === mod.BREATHE_IDLE_MS,
+        String(settled?.delay));
+    } finally {
+      if (activated) piT.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" });
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

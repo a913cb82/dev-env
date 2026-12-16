@@ -687,7 +687,6 @@ function buildTraceFor(
   let seenThinkMask = "";
   let seenThemeKey = "";
   const sync = (): boolean => {
-    const themeKey = themeFingerprint(theme);
     const current = traceEntries.get(toolCallId)?.runId ?? runId;
     const ids = traceRuns.get(current) ?? EMPTY_IDS;
     // Which component of the run paints it? The owner is the run's first
@@ -695,12 +694,14 @@ function buildTraceFor(
     const isOwner = ids[0] === toolCallId || (ids.length === 0 && traceOwnerId(current) === toolCallId);
     if (process.env.COLLAPSE_TRACE_DEBUG) console.error("SYNC", toolCallId, "run", current, "ids", JSON.stringify(ids), "owner", isOwner, "rev", runRevision(current));
     if (!isOwner) {
-      // The fast path: an empty member's output cannot change with its run.
+      // The fast path: an empty member's output cannot change with its run,
+      // and it paints no text, so it must not sample the theme either.
       if (seenOwner && trace.children.length > 0) trace.clear();
       seenRun = current;
       seenOwner = false;
       return false;
     }
+    const themeKey = themeFingerprint(theme);
     // renderCall updates this on every reuse (Pi hands a fresh context when
     // ctrl+o flips); paint with the latest one, not the creation closure.
     const ownerNow = (trace as { collapseOwner?: unknown }).collapseOwner ?? ownerCtx;
@@ -959,10 +960,13 @@ export function collapseTool(
       // without a remount. Reuse the view across Pi invalidates: the
       // signature gate inside skips paints whose inputs did not move.
       const state = (context?.state ?? {}) as CollapseSlots;
-      const themeKey = themeFingerprint(theme);
       const cached = state.collapseTrace;
+      // Theme object identity is enough here: if the same Pi theme proxy
+      // swaps palettes behind its stable identity, the trace's own sync
+      // fingerprint repaints the owner on its next render. Non-owner members
+      // never paint, so sampling the theme here was pure per-frame waste.
       if (cached && state.collapseTraceId === entry.id &&
-          state.collapseTraceTheme === theme && state.collapseTraceThemeKey === themeKey) {
+          state.collapseTraceTheme === theme) {
         (cached as { collapseOwner?: unknown }).collapseOwner = context;
         return cached;
       }
@@ -970,7 +974,6 @@ export function collapseTool(
       state.collapseTrace = trace;
       state.collapseTraceId = entry.id;
       state.collapseTraceTheme = theme;
-      state.collapseTraceThemeKey = themeKey;
       return trace;
     },
     renderResult(result: any, options: any, theme: Theme, context: any): Component {
