@@ -182,8 +182,7 @@ function truncateEndWidth(text: string, maxWidth: number): string {
 
 /** Room for a row's left side: the same column arithmetic CollapsedLine
  *  uses, so the label and the count agree on the right edge. */
-function rowBudget(pi: ExtensionAPI, count = "", live = false): number {
-  const pad = liveOutputPad(pi);
+function rowBudget(pi: ExtensionAPI, count = "", live = false, pad = liveOutputPad(pi)): number {
   // With outputPad=0 a live row still draws the wheel in column 1; the label
   // budget assumed no prefix, so subtract that cell for live rows.
   const prefixExtra = live && pad === 0 ? 1 : 0;
@@ -322,6 +321,14 @@ function normalizedOutputPad(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.floor(value)
     : fallback;
+}
+
+/** The rendering context usually knows its own pad; only fall back to reading
+ *  Pi settings when the host omitted it. */
+function contextOutputPad(context: any, pi: ExtensionAPI): number {
+  const own = context?.outputPad;
+  if (typeof own === "number" && Number.isFinite(own) && own >= 0) return Math.floor(own);
+  return liveOutputPad(pi);
 }
 
 /** Stock content for one opened trace row, boxed like Pi's own section. The
@@ -473,15 +480,15 @@ function addThinkingPreview(
   toolCallId: string,
   item: ThinkingItem,
   theme: Theme,
-  pi: ExtensionAPI,
+  pad: number,
 ): void {
   // A thinking that already grew its own (traced) tool is done: the tool
   // row spins, this preview settles to the rail.
   const thinkingLive = isSpinningLiveItem(item);
   item.markdown ??= {};
   const thinkingRow = item.open
-    ? cachedThinkingMarkdown(item.markdown, item.text, liveOutputPad(pi), theme)
-    : new CollapsedLine(thinkingRowPreview(theme, item.text), theme.fg("dim", formatCharCount(item.text.length)), liveOutputPad(pi), theme, thinkingLive);
+    ? cachedThinkingMarkdown(item.markdown, item.text, pad, theme)
+    : new CollapsedLine(thinkingRowPreview(theme, item.text), theme.fg("dim", formatCharCount(item.text.length)), pad, theme, thinkingLive);
   trace.addChild(
     new MouseRegion(thinkingRow, (event: any) => {
       if (!event || event.type !== "click" || event.button !== "left") return undefined;
@@ -503,9 +510,9 @@ function addFooter(
   toolCallId: string,
   time: string,
   theme: Theme,
-  pi: ExtensionAPI,
+  pad: number,
 ): void {
-  const footer = new CollapsedLine(quietText(theme, "Collapse"), time, liveOutputPad(pi), theme, false, "▴");
+  const footer = new CollapsedLine(quietText(theme, "Collapse"), time, pad, theme, false, "▴");
   trace.addChild(
     new MouseRegion(footer, (event: any) => {
       if (!event || event.type !== "click" || event.button !== "left") return undefined;
@@ -524,26 +531,27 @@ function buildToolRow(
   ownerCtx: any,
   pi: ExtensionAPI,
   piExpanded: boolean,
+  pad: number,
 ): Component {
   if (entry.rowOpen) return buildOpenedRow(entry, theme, ownerCtx, piExpanded);
   const live = entryIsLive(entry);
   const count = countSuffix(theme, entry);
   const textChars = live ? argsTextChars(entry.args) : 0;
   let right = count;
-  let left = makeLeftFor(entry.toolName, theme, entry.args, entry.isError, rowBudget(pi, right, live), live);
+  let left = makeLeftFor(entry.toolName, theme, entry.args, entry.isError, rowBudget(pi, right, live, pad), live);
   if (live && left.cut && textChars > visibleWidth(left.text)) {
     const liveRight = liveCountSuffix(theme, textChars);
     if (liveRight) {
       right = liveRight;
-      left = makeLeftFor(entry.toolName, theme, entry.args, entry.isError, rowBudget(pi, right, true), true);
+      left = makeLeftFor(entry.toolName, theme, entry.args, entry.isError, rowBudget(pi, right, true, pad), true);
     }
   }
-  return new CollapsedLine(left.text, right, liveOutputPad(pi), theme, live);
+  return new CollapsedLine(left.text, right, pad, theme, live);
 }
 
 /** Paint one run into `trace`: header or rows + footer. Re-runs whenever
  *  the owner or the run changes (see buildTrace). */
-function paintTrace(trace: Container, runId: number, toolCallId: string, theme: Theme, ownerCtx: any, pi: ExtensionAPI): void {
+function paintTrace(trace: Container, runId: number, toolCallId: string, theme: Theme, ownerCtx: any, pi: ExtensionAPI, pad: number): void {
   // A click must act on the run the registry currently assigns: a re-plan
   // can move this tool between paints, and the header closure would then
   // open the old id while the next sync paints the new run closed.
@@ -570,7 +578,7 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
     const header = new CollapsedLine(
       summary,
       time,
-      liveOutputPad(pi),
+      pad,
       theme,
       liveHeader,
       marker,
@@ -620,12 +628,12 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
       }
     }
   }
-  for (const item of topThinkings) addThinkingPreview(trace, runId, toolCallId, item, theme, pi);
+  for (const item of topThinkings) addThinkingPreview(trace, runId, toolCallId, item, theme, pad);
   for (const id of toolIds) {
     const entry = traceEntries.get(id);
     if (!entry) continue;
-    for (const item of beforeMap.get(id) ?? []) addThinkingPreview(trace, runId, toolCallId, item, theme, pi);
-    const row = buildToolRow(entry, theme, ownerCtx, pi, piExpanded);
+    for (const item of beforeMap.get(id) ?? []) addThinkingPreview(trace, runId, toolCallId, item, theme, pad);
+    const row = buildToolRow(entry, theme, ownerCtx, pi, piExpanded, pad);
     trace.addChild(
       new MouseRegion(row, (event: any) => {
         if (!event || event.type !== "click" || event.button !== "left") return undefined;
@@ -637,7 +645,7 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
         return { handled: true };
       }),
     );
-    for (const item of afterMap.get(id) ?? []) addThinkingPreview(trace, runId, toolCallId, item, theme, pi);
+    for (const item of afterMap.get(id) ?? []) addThinkingPreview(trace, runId, toolCallId, item, theme, pad);
   }
   // Footer collapses the run back to its header. The collapse resets any
   // row the user opened (see toggleRunOpen), so reopening restores the
@@ -645,7 +653,7 @@ function paintTrace(trace: Container, runId: number, toolCallId: string, theme: 
   if (ids.length >= 1) {
     // Same clock as the header; long blocks keep the time visible at the
     // bottom even when the top header has scrolled out of the viewport.
-    addFooter(trace, runId, toolCallId, time, theme, pi);
+    addFooter(trace, runId, toolCallId, time, theme, pad);
   }
 }
 
@@ -743,7 +751,7 @@ function buildTraceFor(
     // retries: fail-open means keep the last good frame, not freeze it.
     const previousChildren = trace.children;
     try {
-      paintTrace(trace, current, toolCallId, theme, ownerNow, pi);
+      paintTrace(trace, current, toolCallId, theme, ownerNow, pi, pad);
     } catch (error) {
       trace.children = previousChildren;
       const stack = (error as { stack?: unknown })?.stack;
@@ -930,7 +938,7 @@ export function collapseTool(
         if (!needsBox) return inner;
         const box = stockBox(
           theme, state, context?.isPartial, context?.isError,
-          normalizedOutputPad(context?.outputPad, liveOutputPad(pi)),
+          contextOutputPad(context, pi),
         );
         box.clear();
         box.addChild(inner);
@@ -942,7 +950,8 @@ export function collapseTool(
       if (!entry) {
         const live = !!context?.isPartial && !context?.isError;
         const right = countSuffix(theme, context?.state ?? {});
-        return new CollapsedLine(makeLeft(theme, args, !!context?.isError, rowBudget(pi, right, live)), right, liveOutputPad(pi), theme, live);
+        const pad = liveOutputPad(pi);
+        return new CollapsedLine(makeLeft(theme, args, !!context?.isError, rowBudget(pi, right, live, pad)), right, pad, theme, live);
       }
       const changed = traceSync(entry, args, context);
       backfillRendererTiming(context?.state, entry);
@@ -991,7 +1000,7 @@ export function collapseTool(
         if (!needsBox) return inner;
         const box = stockBox(
           theme, state, options?.isPartial, context?.isError,
-          normalizedOutputPad(context?.outputPad, liveOutputPad(pi)),
+          contextOutputPad(context, pi),
         );
         box.clear();
         if (state.collapseCall) box.addChild(state.collapseCall);

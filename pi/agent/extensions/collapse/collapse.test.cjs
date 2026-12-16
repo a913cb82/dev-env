@@ -7859,6 +7859,89 @@ function clickFirstRow(comp) {
     }
   }
 
+  // 137. Hot render paths read Pi settings once per frame, not once per row:
+  // getSettings() structured-clones the full settings object, so an open run
+  // with k tool rows or a thinking shadow must share one snapshot per call.
+  {
+    const mod = await jiti.import(path.join(HERE, "index.ts"));
+    const factory = mod.default ?? mod;
+    const piG = createMockPi();
+    const baseSettings = piG.getSettings;
+    let settingsCalls = 0;
+    piG.getSettings = () => {
+      settingsCalls++;
+      return baseSettings();
+    };
+    factory(piG);
+    try {
+      mod.resetTraceState();
+      mod.resetLabelsState?.();
+      mod.resetDetachState?.();
+      mod.resetWrapState?.();
+      mod.resetRowsState?.();
+      const mkCtx = (toolCallId, args, state) => ({
+        args, toolCallId, invalidate: () => {}, lastComponent: undefined, state,
+        cwd: "/repo", executionStarted: true, argsComplete: true, isPartial: false,
+        expanded: false, showImages: true, isError: false,
+      });
+      const tools = ["read", "bash", "grep", "find", "ls"];
+      const argFor = {
+        read: { path: "/tmp/a.txt" }, bash: { command: "echo hi" },
+        grep: { pattern: "needle", path: "/tmp" }, find: { pattern: "*.js", path: "/tmp" },
+        ls: { path: "/tmp" },
+      };
+      const components = [];
+      for (let i = 0; i < tools.length; i++) {
+        const name = tools[i];
+        const state = {};
+        const comp = piG.tools.get(name).renderCall(
+          argFor[name], theme, mkCtx(`settings-${i}`, argFor[name], state),
+        );
+        if (i === 0) components.push({ comp, state, args: argFor[name], id: `settings-${i}` });
+      }
+      const owner = components[0].comp;
+      // Open the shared run, then measure the paint that builds every row.
+      owner.children[0].onMouse({ type: "click", button: "left" });
+      settingsCalls = 0;
+      owner.render(100);
+      check("open run paints all rows", owner.children.length === tools.length + 2,
+        String(owner.children.length));
+      check("open run paint reads settings once",
+        settingsCalls === 1, String(settingsCalls));
+      settingsCalls = 0;
+      owner.render(100);
+      check("steady run frame reads settings once",
+        settingsCalls === 1, String(settingsCalls));
+
+      // A thinking row's render shadow must not re-read settings for each
+      // branch it probes (relabel, standalone, mixed, inline, rail).
+      const contentContainer = {
+        children: [new Spacer(), new Text("Thinking...")],
+        removeChild() {},
+      };
+      const thinkRow = {
+        lastMessage: { role: "assistant", content: [{ type: "thinking", thinking: "deep thought" }] },
+        hiddenThinkingLabel: "deep thought",
+        outputPad: 1,
+        isStreaming: false,
+        contentContainer,
+        children: [contentContainer],
+        render: () => [" deep thought"],
+        handleMouse: () => undefined,
+        updateContent() {},
+        setHiddenThinkingLabel(label) { this.hiddenThinkingLabel = label; },
+      };
+      mod.captureWalkerTui({ children: [thinkRow] });
+      mod.reconcileThinkingLabels(piG);
+      settingsCalls = 0;
+      thinkRow.render(80);
+      check("thinking row render reads settings once",
+        settingsCalls === 1, String(settingsCalls));
+    } finally {
+      try { piG.handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }); } catch {}
+    }
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

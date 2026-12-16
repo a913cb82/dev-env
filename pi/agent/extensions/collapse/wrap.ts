@@ -138,7 +138,7 @@ function syncRowUpdates(
           // A partially detached mixed row must not resurrect Pi's hidden
           // thinking label after its content rebuild.
           healPartialDetachedRow(row);
-          if (!isStandaloneBlockRow(row, pi)) {
+          if (!isStandaloneBlockRow(row, pi, true)) {
             dropLeadingSpacers(row, prevOf());
             squeezeLeadingSpacers(row);
           }
@@ -380,9 +380,8 @@ function isToolComponent(node: unknown): node is {
  *  render through the self shell; foreign/default shells keep their
  *  `Spacer`+`Box` chrome), and the first tool of its trace run (non-owners
  *  render `[]`, nothing to strip). */
-function isWrappable(node: unknown, pi: ExtensionAPI): boolean {
+function isWrappable(node: unknown): boolean {
   try {
-    if (!isHiddenThinking(pi)) return false;
     if (!isToolComponent(node)) return false;
     let shell: string;
     try {
@@ -616,7 +615,7 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
           continue;
         }
       }
-      if (isWrappable(node, pi)) {
+      if (isWrappable(node)) {
         // Resolve the previous sibling at render time: siblings above can be
         // removed (detached thinking rows), and a captured index then points
         // at the wrong node — the block would strip Pi's separator after
@@ -643,7 +642,7 @@ export function wrappingPass(pi: ExtensionAPI): WrapCounts {
           return at > 0 ? live[at - 1] : undefined;
         };
         try {
-          if (!isStandaloneBlockRow(node, pi)) {
+          if (!isStandaloneBlockRow(node, pi, true)) {
             counts.spacers += dropLeadingSpacers(node, getPrev());
             counts.spacers += squeezeLeadingSpacers(node);
           }

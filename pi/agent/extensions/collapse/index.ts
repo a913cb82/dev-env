@@ -133,7 +133,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 122;
+const COLLAPSE_REVISION = 123;
 
 
 /** Slow breather cadence while no run/standalone row is live. */

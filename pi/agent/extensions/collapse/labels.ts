@@ -522,9 +522,9 @@ function findLabelLines(
  *  (streaming deltas plus the Working ticks) turns it with no timer and no
  *  poke handle. Settled rows keep the rail. The wheel inherits the label's
  *  own grey style: motion, not color, carries the live signal here. */
-function railLines(lines: string[], row: any, pi: ExtensionAPI): string[] {
+function railLines(lines: string[], row: any, pi: ExtensionAPI, hidden?: boolean): string[] {
   try {
-    if (!isHiddenThinking(pi)) return lines;
+    if (!(hidden === undefined ? isHiddenThinking(pi) : hidden)) return lines;
     const label = row?.hiddenThinkingLabel;
     if (typeof label !== "string" || label === "") return lines;
     const pad = typeof row?.outputPad === "number" ? row.outputPad : liveOutputPad(pi);
@@ -773,7 +773,7 @@ export function restoreThinkingLabel(row: unknown, pi: ExtensionAPI): void {
     const thinking = extractThinkingText(message);
     if (!thinking) return;
     const width = currentColumns();
-    const pad = liveOutputPad(pi);
+    const pad = rowOutputPad(row, pi);
     installRowRail(row, pi);
     const before = row.hiddenThinkingLabel;
     try { standaloneOwned.delete(row); } catch { /* cosmetic */ }
@@ -804,15 +804,15 @@ let rowColumns = new WeakMap<object, { cols: number; pad: number; message: unkno
 /** Relabel one row in place when the terminal width, message or label state
  *  changed since its last render. Runs before the row renders, so the resize
  *  frame is already correct instead of waiting for the 1s poll. */
-function maybeRelabel(row: any, pi: ExtensionAPI): void {
+function maybeRelabel(row: any, pi: ExtensionAPI, hidden?: boolean): void {
   try {
     const cols = currentColumns();
     if (cols === undefined) return;
-    if (!isHiddenThinking(pi)) return;
+    if (!(hidden === undefined ? isHiddenThinking(pi) : hidden)) return;
     if (isRowLiveHosted(row)) return;
     const message = row.lastMessage;
     if (message?.role !== "assistant") return;
-    const pad = liveOutputPad(pi);
+    const pad = rowOutputPad(row, pi);
     const cached = rowColumns.get(row);
     if (cached && cached.cols === cols && cached.pad === pad && cached.message === message &&
         cached.label === row.hiddenThinkingLabel) return;
@@ -822,7 +822,7 @@ function maybeRelabel(row: any, pi: ExtensionAPI): void {
     // label; the preview belongs inside an opened run and must not replace
     // the block on a resize render.
     if (standaloneMessages.has(message as object) || rowIsStreaming(row) ||
-        (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi) || standaloneMixedEligible(row, pi)))) {
+        (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi, hidden) || standaloneMixedEligible(row, pi, hidden)))) {
       setStandaloneThinking(message, true);
       writeStandaloneLabel(row, message, cols, pad, undefined, pi);
       rowColumns.set(row, { cols, pad, message, label: row.hiddenThinkingLabel });
@@ -886,9 +886,9 @@ function rowHasStandaloneLabel(row: any): boolean {
 }
 
 /** Structural eligibility for the custom block, before ownership. */
-function standaloneEligible(row: any, pi?: ExtensionAPI): boolean {
+function standaloneEligible(row: any, pi?: ExtensionAPI, hidden?: boolean): boolean {
   if (!row || typeof row !== "object") return false;
-  if (pi && !isHiddenThinking(pi)) return false;
+  if (pi && !(hidden === undefined ? isHiddenThinking(pi) : hidden)) return false;
   if (isRowLiveHosted(row)) return false;
   const container = row.contentContainer as { children?: unknown } | undefined;
   if (!container || !Array.isArray(container.children)) return false;
@@ -905,9 +905,9 @@ function standaloneEligible(row: any, pi?: ExtensionAPI): boolean {
 /** A pure thinking row that owns a standalone block. Mixed rows keep their
  *  prose and native label click: this custom block must never hide prose.
  *  Error/abort/length rows carry extra Pi-rendered lines and stay stock. */
-function standaloneCandidate(row: any, pi?: ExtensionAPI): boolean {
+function standaloneCandidate(row: any, pi?: ExtensionAPI, hidden?: boolean): boolean {
   try {
-    if (!standaloneEligible(row, pi)) return false;
+    if (!standaloneEligible(row, pi, hidden)) return false;
     const message = row.lastMessage as object;
     return standaloneMessages.has(message) ||
       (row as { isStreaming?: unknown }).isStreaming === true ||
@@ -921,9 +921,9 @@ function standaloneCandidate(row: any, pi?: ExtensionAPI): boolean {
  *  keep the same standalone block shape above its prose. Rows whose worry is
  *  prose BEFORE the thinking, abort/error/length stop lines, or a live host
  *  stay on Pi's native inline layout. */
-function standaloneMixedEligible(row: any, pi?: ExtensionAPI): boolean {
+function standaloneMixedEligible(row: any, pi?: ExtensionAPI, hidden?: boolean): boolean {
   if (!row || typeof row !== "object") return false;
-  if (pi && !isHiddenThinking(pi)) return false;
+  if (pi && !(hidden === undefined ? isHiddenThinking(pi) : hidden)) return false;
   if (isRowLiveHosted(row)) return false;
   const container = row.contentContainer as { children?: unknown } | undefined;
   if (!container || !Array.isArray(container.children)) return false;
@@ -938,9 +938,9 @@ function standaloneMixedEligible(row: any, pi?: ExtensionAPI): boolean {
   return hasProseAfterThinking(message);
 }
 
-function standaloneMixedCandidate(row: any, pi?: ExtensionAPI): boolean {
+function standaloneMixedCandidate(row: any, pi?: ExtensionAPI, hidden?: boolean): boolean {
   try {
-    if (!standaloneMixedEligible(row, pi)) return false;
+    if (!standaloneMixedEligible(row, pi, hidden)) return false;
     const message = row.lastMessage as object;
     return standaloneMessages.has(message) ||
       (row as { isStreaming?: unknown }).isStreaming === true ||
@@ -960,9 +960,9 @@ function rowOutputPad(row: any, pi?: ExtensionAPI): number {
  *  the header keeps the top, one preview or the expanded text follows, and
  *  the footer closes it. Returns undefined when the row is not eligible or
  *  rendering fails, so the row's native render is always a safe fallback. */
-function standaloneLines(row: any, width: number, pi?: ExtensionAPI): string[] | undefined {
+function standaloneLines(row: any, width: number, pi?: ExtensionAPI, hidden?: boolean): string[] | undefined {
   try {
-    return buildStandaloneLines(row, width, pi);
+    return buildStandaloneLines(row, width, pi, hidden);
   } catch {
     return undefined;
   }
@@ -1017,8 +1017,8 @@ function standaloneBlockLines(
   return lines;
 }
 
-function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI): string[] | undefined {
-  if (!standaloneCandidate(row, pi)) return undefined;
+function buildStandaloneLines(row: any, width: number, pi?: ExtensionAPI, hidden?: boolean): string[] | undefined {
+  if (!standaloneCandidate(row, pi, hidden)) return undefined;
   const message = row.lastMessage;
   const lines = standaloneBlockLines(row, message, width, pi, true);
   if (!lines) return undefined;
@@ -1054,9 +1054,10 @@ function standaloneMixedLayout(
   width: number,
   pi: ExtensionAPI,
   renderOrig: () => string[],
+  hidden?: boolean,
 ): BlockLayout | undefined {
   try {
-    if (!standaloneMixedCandidate(row, pi)) return undefined;
+    if (!standaloneMixedCandidate(row, pi, hidden)) return undefined;
     const message = row.lastMessage;
     const native = renderOrig();
     if (!Array.isArray(native)) return undefined;
@@ -1084,13 +1085,13 @@ function standaloneMixedLayout(
  *  the row would hide user-visible content. Clicks cycle only the label
  *  line (label → preview → full → label) instead of falling through to Pi
  *  native full-text on the first click; everything else renders natively. */
-function standaloneInlineApplicable(row: any, pi?: ExtensionAPI): boolean {
+function standaloneInlineApplicable(row: any, pi?: ExtensionAPI, hidden?: boolean): boolean {
   try {
     if (!row || typeof row !== "object") return false;
-    if (pi && !isHiddenThinking(pi)) return false;
+    if (pi && !(hidden === undefined ? isHiddenThinking(pi) : hidden)) return false;
     if (isRowLiveHosted(row)) return false;
     if (!rowHasStandaloneLabel(row)) return false;
-    if (standaloneCandidate(row, pi)) return false;
+    if (standaloneCandidate(row, pi, hidden)) return false;
     const message = (row as { lastMessage?: unknown }).lastMessage;
     if (!message || typeof message !== "object") return false;
     if ((message as { role?: unknown }).role !== "assistant") return false;
@@ -1137,9 +1138,10 @@ function standaloneInlineRender(
   width: number,
   pi: ExtensionAPI,
   renderOrig: () => string[],
+  hidden?: boolean,
 ): BlockLayout | undefined {
   try {
-    if (!standaloneInlineApplicable(row, pi)) return undefined;
+    if (!standaloneInlineApplicable(row, pi, hidden)) return undefined;
     const message = (row as { lastMessage?: unknown }).lastMessage as {
       role?: unknown; content?: unknown; stopReason?: unknown;
     };
@@ -1150,7 +1152,7 @@ function standaloneInlineRender(
     if (!view.open && (row as { isStreaming?: unknown }).isStreaming === true) {
       writeStandaloneLabel(row, message, width, pad, Date.now(), pi);
     }
-    const lines = railLines(renderOrig(), row, pi);
+    const lines = railLines(renderOrig(), row, pi, hidden);
     const found = findLabelLines(lines, row?.hiddenThinkingLabel, pad);
     if (found.length === 0) return undefined;
     const first = found[0]!.index;
@@ -1254,17 +1256,20 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
     if (typeof renderBase !== "function") return false;
     const orig = renderBase.bind(row);
     const shadowRender = (width: number): string[] => {
-      maybeRelabel(row, pi);
+      const hidden = isHiddenThinking(pi);
+      maybeRelabel(row, pi, hidden);
       healPartialDetachedRow(row);
-      const block = standaloneLines(row, width, pi);
-      if (block) return block;
-      const mixed = standaloneMixedLayout(row, width, pi, () => orig(width));
-      if (mixed) return mixed.lines;
-      const inline = standaloneInlineRender(row, width, pi, () => orig(width));
-      if (inline) return inline.lines;
+      if (hidden) {
+        const block = standaloneLines(row, width, pi, true);
+        if (block) return block;
+        const mixed = standaloneMixedLayout(row, width, pi, () => orig(width), true);
+        if (mixed) return mixed.lines;
+        const inline = standaloneInlineRender(row, width, pi, () => orig(width), true);
+        if (inline) return inline.lines;
+      }
       standaloneViews.delete(row);
       const lines = orig(width);
-      return railLines(lines, row, pi);
+      return railLines(lines, row, pi, hidden);
     };
     target.render = shadowRender;
     // A standalone block is all ours: the row's stock MouseRegion would
@@ -1282,12 +1287,13 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
           return handle(event);
         }
         const width = typeof event.width === "number" ? event.width : (currentColumns() ?? 80);
+        const hidden = isHiddenThinking(pi);
         const translateBelow = (layout: BlockLayout, y: number): unknown =>
           layout.delta !== 0
             ? handle({ ...(event as Record<string, unknown>), y: y - layout.delta })
             : handle(event);
-        if (!standaloneCandidate(row, pi)) {
-          const mixed = standaloneMixedLayout(row, width, pi, () => orig(width));
+        if (!standaloneCandidate(row, pi, hidden)) {
+          const mixed = standaloneMixedLayout(row, width, pi, () => orig(width), hidden);
           if (mixed) {
             const y = typeof event.y === "number" ? event.y : -1;
             const view = standaloneView(row, (row as any)?.lastMessage);
@@ -1317,7 +1323,7 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
             if (y >= mixed.end) return translateBelow(mixed, y);
             return { handled: true };
           }
-          const inline = standaloneInlineRender(row, width, pi, () => orig(width));
+          const inline = standaloneInlineRender(row, width, pi, () => orig(width), hidden);
           if (!inline) return handle(event);
           const y = typeof event.y === "number" ? event.y : -1;
           const view = standaloneView(row, (row as any)?.lastMessage);
@@ -1344,7 +1350,7 @@ export function installRowRail(row: unknown, pi: ExtensionAPI): boolean {
           // delta; translate back to Pi's native child coordinates.
           return y >= inline.end ? translateBelow(inline, y) : handle(event);
         }
-        const lines = standaloneLines(row, width, pi);
+        const lines = standaloneLines(row, width, pi, hidden);
         if (!lines) return handle(event);
         const y = typeof event.y === "number" ? event.y : -1;
         const view = standaloneView(row, (row as any)?.lastMessage);
@@ -1438,7 +1444,7 @@ export function reconcileThinkingLabels(pi: ExtensionAPI): number {
         // standalone label only counts when the row is still structurally
         // eligible (never on prose or an unsafe stop).
         const standalone = standaloneMessages.has(message as object) || streaming ||
-          (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi) || standaloneMixedEligible(row, pi)));
+          (rowHasStandaloneLabel(row) && (standaloneEligible(row, pi, true) || standaloneMixedEligible(row, pi, true)));
         if (standalone) setStandaloneThinking(message, true);
         // Cache hit first: a steady row costs one WeakMap read per pass, not
         // a rail install. Verify the actual label too: an external Pi rebuild
@@ -1521,7 +1527,6 @@ export function reconcileStreamingLabel(
   now = Date.now(),
 ): number {
   try {
-    if (!isHiddenThinking(pi)) return 0;
     if (!capturedTui || !Array.isArray((capturedTui as { children?: unknown }).children)) return 0;
     // The per-delta path must not walk the transcript. Event/settle walks
     // refresh `liveRows`; here we touch only the rows that can be live now.
@@ -1532,6 +1537,14 @@ export function reconcileStreamingLabel(
         (message !== undefined && own === message);
     };
     let candidates = liveRows.filter(isLive);
+    // Hosted rows already have an empty label and need no write on this
+    // delta. Skip the settings clone (and any tree rescan) when that is the
+    // whole case (prose streaming while its thinking block stays hosted).
+    if (candidates.length > 0 && candidates.every((row) =>
+      isRowLiveHosted(row) && (row as { hiddenThinkingLabel?: unknown }).hiddenThinkingLabel === "")) {
+      return 0;
+    }
+    if (!isHiddenThinking(pi)) return 0;
     if (message != null) {
       // A text-only message has no thinking row worth finding. Cheap
       // yes/no check: this runs on every delta.
@@ -1557,7 +1570,7 @@ export function reconcileStreamingLabel(
       candidates = liveRows.filter(isLive);
     }
     const width = currentColumns();
-    const pad = liveOutputPad(pi);
+    let pad: number | undefined;
     let written = 0;
     for (const row of candidates) {
       try {
@@ -1590,6 +1603,7 @@ export function reconcileStreamingLabel(
       // a hosted thinking inside an opened run.
       setStandaloneThinking(own, true);
       const before = row.hiddenThinkingLabel;
+      pad ??= liveOutputPad(pi);
       writeStandaloneLabel(row, own, width, pad, now, pi);
       labeledFor.delete(row);
       if (row.hiddenThinkingLabel !== before) {
@@ -1615,9 +1629,9 @@ export function walkerWidget(): Component {
 
 /** True for a pure standalone block row (no prose/tools): its custom render
  *  ignores Pi's child layout, so wrapper spacer surgery is unnecessary. */
-export function isStandaloneBlockRow(row: unknown, pi: ExtensionAPI): boolean {
+export function isStandaloneBlockRow(row: unknown, pi: ExtensionAPI, hidden?: boolean): boolean {
   try {
-    return standaloneCandidate(row, pi) || standaloneMixedCandidate(row, pi);
+    return standaloneCandidate(row, pi, hidden) || standaloneMixedCandidate(row, pi, hidden);
   } catch {
     return false;
   }

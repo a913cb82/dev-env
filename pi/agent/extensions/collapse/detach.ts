@@ -721,11 +721,13 @@ function removeLiveThinking(row: object): void {
 
 /** Restore every hosted row (visibility flip, opt-out, reset, reload). */
 export function cleanupLiveHosts(pi: ExtensionAPI): void {
+  if (liveThinkingRows.size === 0) return;
+  const hidden = isHiddenThinking(pi);
   for (const row of [...liveThinkingRows]) {
     removeLiveThinking(row);
     // Visible thinking renders stock content, not a hidden label: leave the
     // row untouched when collapse is off.
-    if (isHiddenThinking(pi)) restoreThinkingLabel(row, pi);
+    if (hidden) restoreThinkingLabel(row, pi);
   }
 }
 
@@ -816,12 +818,15 @@ function upsertLiveThinking(
  *  rows — no tree walk. Returns 1 when the row is hosted. */
 export function reconcileLiveThinking(pi: ExtensionAPI, message?: unknown): number {
   try {
+    // Text-only deltas have no live thinking to host; avoid both the settings
+    // clone and the row scan that r89 removed from this per-token path. With
+    // no live hosts there is nothing to clean up, so visibility can be
+    // skipped until a thinking delta actually needs it.
+    if (message != null && !hasThinkingText(message) && liveThinkingRows.size === 0) return 0;
     if (!isHiddenThinking(pi) || !isDetachEnabled()) {
       cleanupLiveHosts(pi);
       return 0;
     }
-    // Text-only deltas have no live thinking to host; avoid the row scan
-    // that r89 removed from this per-token path.
     if (message != null && !hasThinkingText(message)) return 0;
     const row = findStreamingRow(message);
     if (!row || !isThinkingRow(row)) return 0;
