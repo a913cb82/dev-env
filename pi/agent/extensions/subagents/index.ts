@@ -504,12 +504,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		} catch {
 			return;
 		}
-		if (pending && !keepAlive) {
-			keepAlive = setInterval(() => {}, 60000);
-		} else if (!pending && keepAlive) {
-			clearInterval(keepAlive);
-			keepAlive = undefined;
-		}
+		if (pending) ensureKeepAlive();
+		else clearKeepAlive();
+	};
+	const ensureKeepAlive = () => {
+		if (!runtime || shuttingDown || keepAlive) return;
+		keepAlive = setInterval(() => {}, 60000);
+	};
+	const clearKeepAlive = () => {
+		if (!keepAlive) return;
+		clearInterval(keepAlive);
+		keepAlive = undefined;
 	};
 
 	/** Deliver finished-but-undelivered child results to this session, debounced so parallel finishes batch into one message. */
@@ -797,12 +802,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
 	const trackChild = (record: AgentRecord) => {
 		if (shuttingDown) return;
+		if (!isTerminalStatus(record.status)) {
+			// A nonterminal transition proves a tracked run is alive, so start
+			// keep-alive and the spinner directly without rescanning the registry
+			// on every streamed/tool event. Terminal transitions reconcile the
+			// whole subtree below.
+			ensureKeepAlive();
+			widget?.pokeProgress(true);
+			return;
+		}
 		refreshKeepAlive();
-		// Every parent-observed record transition (spawn, status flip, settle,
-		// cancel) syncs the tab spinner at once; the tree tick stays a
-		// backstop for changes no parent observes (mesh-down self-finalize).
+		// Every parent-observed terminal transition (settle, cancel) syncs the
+		// tab spinner at once; the tree tick stays a backstop for changes no
+		// parent observes (mesh-down self-finalize).
 		widget?.pokeProgress();
-		if (isTerminalStatus(record.status)) scheduleDelivery();
+		scheduleDelivery();
 	};
 	// Self-reported completion: a live parent process owns our monitor (even
 	// when its session settled with live children), so our settle reaches it

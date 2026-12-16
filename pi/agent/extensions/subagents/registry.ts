@@ -9,7 +9,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { isUsageSummary, sanitizeRunId } from "./types.ts";
 import type { AgentRecord, AgentStatus, SubagentMessageMode } from "./types.ts";
 
@@ -63,9 +63,9 @@ function writeCancellationMarker(agentDir: string, record: AgentRecord): void {
 	atomicWrite(target, `${JSON.stringify(marker)}\n`);
 }
 
-function readCancellationMarker(agentDir: string, runId: string): CancellationMarker | undefined {
+function readCancellationMarker(agentDir: string, runId: string, entries?: ReadonlySet<string>): CancellationMarker | undefined {
 	const target = markerPath(agentDir, runId, "cancelled");
-	if (!existsSync(target)) return undefined;
+	if (entries ? !entries.has(basename(target)) : !existsSync(target)) return undefined;
 	try {
 		const value = JSON.parse(readFileSync(target, "utf8")) as Partial<CancellationMarker>;
 		if (value.version === 1 && value.runId === runId && typeof value.cancelledAt === "string") {
@@ -136,12 +136,13 @@ export function markRecordResultState(agentDir: string, record: AgentRecord, fla
 	bumpGeneration(agentDir);
 }
 
-function applyMarkers(agentDir: string, record: AgentRecord): AgentRecord {
+function applyMarkers(agentDir: string, record: AgentRecord, entries?: ReadonlySet<string>): AgentRecord {
+	const present = entries ? (target: string) => entries.has(basename(target)) : existsSync;
 	let result = record;
-	if (existsSync(resultStatePath(agentDir, record, "resultsDelivered"))) {
+	if (present(resultStatePath(agentDir, record, "resultsDelivered"))) {
 		result = { ...result, resultsDelivered: true };
 	}
-	const cancellation = readCancellationMarker(agentDir, record.runId);
+	const cancellation = readCancellationMarker(agentDir, record.runId, entries);
 	if (cancellation) {
 		result = {
 			...result,
@@ -156,7 +157,7 @@ function applyMarkers(agentDir: string, record: AgentRecord): AgentRecord {
 					: cancellation.cancelledAt,
 		};
 	}
-	if (existsSync(markerPath(agentDir, record.runId, "closed"))) {
+	if (present(markerPath(agentDir, record.runId, "closed"))) {
 		result = { ...result, pid: undefined, pidStartTime: undefined };
 	}
 	return result;
@@ -514,13 +515,15 @@ function reconcileDeadProcess(record: AgentRecord): AgentRecord {
 export function readRecords(agentDir: string): AgentRecord[] {
 	const dir = registryDir(agentDir);
 	if (!existsSync(dir)) return [];
+	const names = readdirSync(dir);
+	const entries = new Set(names);
 	const records: AgentRecord[] = [];
-	for (const name of readdirSync(dir)) {
+	for (const name of names) {
 		if (!name.endsWith(".json")) continue;
 		try {
 			const value: unknown = JSON.parse(readFileSync(join(dir, name), "utf8"));
 			if (!isRecord(value)) continue;
-			records.push(reconcileDeadProcess(applyMarkers(agentDir, value)));
+			records.push(reconcileDeadProcess(applyMarkers(agentDir, value, entries)));
 		} catch {
 			// A malformed or half-cleaned record must not break the whole footer.
 		}
@@ -589,12 +592,16 @@ export function getCachedRecords(agentDir: string): AgentRecord[] {
 	const hit = recordCache.get(agentDir);
 	if (hit && hit.generation === generation) {
 		recordCacheHits++;
-		return refreshLiveness(hit.records);
+		const current = refreshLiveness(hit.records);
+		// Persist a derived death so later hits reuse the same failed view
+		// instead of allocating and kill-probing the dead pid forever.
+		if (current !== hit.records) hit.records = current;
+		return current;
 	}
 	recordCacheMisses++;
 	const records = readRecords(agentDir);
 	recordCache.set(agentDir, { generation, records });
-	return refreshLiveness(records);
+	return records;
 }
 
 /** Drop cached scans: one directory, or the whole cache when omitted. */
@@ -617,13 +624,18 @@ export function recordCacheDebug(): { entries: number; hits: number; misses: num
  * Returns the same reference when nothing flipped.
  */
 function refreshLiveness(records: AgentRecord[]): AgentRecord[] {
-	let changed = false;
-	const out = records.map((record) => {
+	let out: AgentRecord[] | undefined;
+	for (let index = 0; index < records.length; index++) {
+		const record = records[index]!;
 		const current = reconcileDeadProcess(record);
-		if (current !== record) changed = true;
-		return current;
-	});
-	return changed ? out : records;
+		if (current === record) {
+			if (out) out.push(record);
+		} else {
+			if (!out) out = records.slice(0, index);
+			out.push(current);
+		}
+	}
+	return out ?? records;
 }
 
 export interface PruneOptions {

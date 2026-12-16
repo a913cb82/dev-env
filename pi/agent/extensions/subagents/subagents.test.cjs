@@ -36,6 +36,15 @@ fs.readdirSync = function (...args) {
 	if (countReaddirFor !== null && String(args[0]) === countReaddirFor) readdirScanCount++;
 	return realReaddirSync.apply(this, args);
 };
+// Existence-probe counter for the marker scan perf test: readRecords should
+// derive marker presence from its one readdir, not stat each marker per record.
+let countExistsFor = null;
+let existsCallCount = 0;
+const realExistsSync = fs.existsSync;
+fs.existsSync = function (target) {
+	if (countExistsFor !== null && String(target).startsWith(countExistsFor)) existsCallCount++;
+	return realExistsSync.call(this, target);
+};
 
 function findPiRoot() {
 	if (process.env.PI_ROOT) return process.env.PI_ROOT;
@@ -481,11 +490,39 @@ function check(name, cond, extra) {
 			check("live pid reads as thinking", alive.find((r) => r.runId === "live-pid").status === "thinking");
 			sleeper.kill("SIGKILL");
 			await new Promise((resolveWait) => sleeper.once("close", resolveWait));
-			const ghost = registry.getCachedRecords(liveDir).find((r) => r.runId === "live-pid");
+			const ghostScan = registry.getCachedRecords(liveDir);
+			const ghost = ghostScan.find((r) => r.runId === "live-pid");
 			check("cached records re-derive death without a registry write", ghost && ghost.status === "failed", ghost && ghost.status);
+			const ghostScanAgain = registry.getCachedRecords(liveDir);
+			check("derived process death is cached as one stable failed view", ghostScanAgain === ghostScan && ghostScanAgain.find((r) => r.runId === "live-pid") === ghost && ghost?.status === "failed", JSON.stringify({ sameArray: ghostScanAgain === ghostScan, sameRecord: ghostScanAgain.find((r) => r.runId === "live-pid") === ghost }));
 		} finally {
 			try { sleeper.kill("SIGKILL"); } catch { /* already reaped */ }
 		}
+	}
+
+	// Full scans spread the marker checks over the readdir result instead of
+	// probing three sidecar paths per record with existsSync.
+	{
+		const probeDir = path.join(sandbox, "marker-probe");
+		const probeA = registry.saveRecord(probeDir, mk("probe-a", "root"));
+		registry.saveRecord(probeDir, mk("probe-b", "root", { status: "cancelled" }));
+		registry.saveRecord(probeDir, mk("probe-c", "root", { status: "thinking" }));
+		registry.markRecordResultState(probeDir, probeA, "resultsDelivered");
+		registry.clearRecordPid(probeDir, probeA);
+		countExistsFor = registry.registryDir(probeDir);
+		existsCallCount = 0;
+		let probeRows = [];
+		try {
+			probeRows = registry.readRecords(probeDir);
+		} finally {
+			countExistsFor = null;
+		}
+		check("readRecords probes only its runs directory for marker presence", existsCallCount === 1, `exists=${existsCallCount}`);
+		check("marker-derived scan keeps delivered and cancelled state",
+			probeRows.find((r) => r.runId === "probe-a")?.resultsDelivered === true
+			&& probeRows.find((r) => r.runId === "probe-a")?.pid === undefined
+			&& probeRows.find((r) => r.runId === "probe-b")?.status === "cancelled",
+			JSON.stringify(probeRows.map((r) => ({ runId: r.runId, status: r.status, delivered: r.resultsDelivered, pid: r.pid }))));
 	}
 
 	// --- registry prune (perf: bound unbounded runs-dir growth) ---
@@ -2477,6 +2514,78 @@ function check(name, cond, extra) {
 	if (savedQueueCmd === undefined) delete process.env.PI_SUBAGENT_COMMAND;
 	else process.env.PI_SUBAGENT_COMMAND = savedQueueCmd;
 	check("freed queued run still starts and completes", queueDone?.status === "completed", queueDone && `${queueDone.status} ${queueDone.error}`);
+
+	// Nonterminal child transitions (message_end, agent_end, next agent_start)
+	// must sync keep-alive and progress without rescanning the registry. The
+	// gated steer keeps the child live across all three events; no other
+	// registry scan belongs in the measured window.
+	{
+		const scanDir = path.join(sandbox, "track-scan-agent");
+		fs.mkdirSync(scanDir, { recursive: true });
+		const scanHandlers = new Map();
+		const scanTools = new Map();
+		const scanGate = newGateDir("track-scan");
+		const scanParent = "track-scan-parent";
+		await withEnv({
+			PI_CODING_AGENT_DIR: scanDir,
+			PI_SUBAGENT_RUN_ID: scanParent,
+			PI_SUBAGENT_ROOT_ID: scanParent,
+			PI_SUBAGENT_COMMAND: path.join(HERE, "fake-pi.cjs"),
+			FAKE_GATE_DIR: scanGate,
+		}, async () => {
+			subagentsExtension({
+				registerFlag: () => {},
+				on: (event, handler) => scanHandlers.set(event, handler),
+				registerMessageRenderer: () => {},
+				registerCommand: () => {},
+				registerTool: (tool) => scanTools.set(tool.name, tool),
+				getFlag: () => undefined,
+				getActiveTools: () => [],
+				getSettings: () => ({}),
+				sendMessage: async () => {},
+				sendUserMessage: async () => {},
+			});
+			await scanHandlers.get("session_start")({}, {
+				sessionManager: { getSessionId: () => scanParent, getEntries: () => [], getBranch: () => [] },
+				cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false,
+			});
+			const scanCtx = { cwd: sandbox, scopedModels: [], ui: {}, model: { provider: "fake", id: "probe" } };
+			try {
+				await scanTools.get("spawn_agent").execute("scan-spawn", { task: "hold", name: "scan-child" }, undefined, undefined, scanCtx);
+				const child = await waitName(scanDir, "scan-child", (record) => !!record.pid);
+				await waitGate(scanGate, child.runId, 1);
+				await waitRecord(scanDir, child.runId, (record) => record.status === "thinking");
+				const sent = await scanTools.get("send_to_subagent").execute("scan-send", { target: "scan-child", message: "next", mode: "steer" }, undefined, undefined, scanCtx);
+				check("live steer queued for scan window", /Sent steering/.test(JSON.stringify(sent.content)), JSON.stringify(sent.content));
+				await until(() => fs.existsSync(mesh.meshSocketPath(mesh.meshSocketDir(scanDir), scanParent)));
+				await tick();
+				await tick();
+				const childFile = path.join(scanDir, "subagents", "runs", `${child.runId}.json`);
+				const beforeExec = JSON.parse(fs.readFileSync(childFile, "utf8")).executionId;
+				countReaddirFor = registry.registryDir(scanDir);
+				readdirScanCount = 0;
+				try {
+					releaseGate(scanGate, child.runId, 1);
+					// Poll the one record file directly: waitRecord would readdir the
+					// measured directory itself. Agent_start for turn 2 proves the
+					// parent processed all three nonterminal transitions.
+					await until(() => {
+						try {
+							return JSON.parse(fs.readFileSync(childFile, "utf8")).executionId !== beforeExec;
+						} catch {
+							return false;
+						}
+					});
+				} finally {
+					countReaddirFor = null;
+				}
+				check("nonterminal child updates perform no registry scan", readdirScanCount === 0, `scans=${readdirScanCount}`);
+			} finally {
+				try { await scanTools.get("cancel_subagent")?.execute("scan-cancel", { target: "scan-child" }, undefined, undefined, scanCtx); } catch { /* cleanup */ }
+				await scanHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
+			}
+		});
+	}
 
 	// Turn backstop: one wrap-up steer at maxTurns, cancel past maxTurns+grace.
 	const turnCtx = (maxTurns, graceTurns) => ({ ...baseCtx(), settings: { ...baseCtx().settings, maxTurns, graceTurns } });

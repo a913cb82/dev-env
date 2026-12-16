@@ -105,11 +105,11 @@ export class SubagentStatusWidget implements Component {
 		};
 		return hideUncollectedRow(record, Date.now(), gate);
 	}
-	private outstanding(): AgentRecord[] {
+	private outstanding(records?: readonly AgentRecord[]): AgentRecord[] {
 		// Runs I dismissed (viewed read-only) stay hidden across reloads, like
 		// delivered ones; a new execution resurfaces under a new key.
 		const dismissed = this.dismissedByMe();
-		const all = getCachedRecords(this.agentDir);
+		const all = records ?? getCachedRecords(this.agentDir);
 		const byId = new Map(all.map((record) => [record.runId, record]));
 		const visible = descendantsOf(all, this.currentRunId).filter(
 			(record) => !(isTerminalStatus(record.status) && (record.resultsDelivered || dismissed.has(executionResultKey(record))))
@@ -154,8 +154,8 @@ export class SubagentStatusWidget implements Component {
 			});
 	}
 
-	private build(): string[] {
-		const rows = this.outstanding();
+	private build(records?: readonly AgentRecord[]): string[] {
+		const rows = this.outstanding(records);
 		if (rows.length === 0) return [];
 		// Compact box-drawing tree: roots bare, children on ├─/└─ branches,
 		// deeper levels guided by │ only where a sibling follows below.
@@ -202,21 +202,27 @@ export class SubagentStatusWidget implements Component {
 
 	/** Sync the tab spinner at once, without rebuilding rows or rendering:
 	 * OSC writes bypass the TUI, so record transitions (spawn, settle,
-	 * cancel) surface instantly instead of waiting for the tree tick. */
-	pokeProgress(): void {
-		syncTerminalProgress(this.progress, this.tui.terminal, {
-			showProgress: this.progressSources.showTerminalProgress(),
-			mainDriving: this.progressSources.isMainDriving(),
-			busy: subtreeBusy(this.agentDir, this.currentRunId),
-		});
+	 * cancel) surface instantly instead of waiting for the tree tick.
+	 * Callers that already know a tracked child is working pass `knownBusy`
+	 * to avoid a registry lookup. */
+	pokeProgress(knownBusy?: boolean): void {
+		const showProgress = this.progressSources.showTerminalProgress();
+		const mainDriving = this.progressSources.isMainDriving();
+		const busy = knownBusy ?? (showProgress && !mainDriving ? subtreeBusy(this.agentDir, this.currentRunId) : false);
+		syncTerminalProgress(this.progress, this.tui.terminal, { showProgress, mainDriving, busy });
 	}
 
 	private refresh(): void {
 		// Drive first, before the unchanged-lines early return: the setting
 		// or the main session can flip with identical rows, and the tab
 		// spinner must agree with the footer on every tick.
-		this.pokeProgress();
-		const lines = this.build();
+		const showProgress = this.progressSources.showTerminalProgress();
+		const mainDriving = this.progressSources.isMainDriving();
+		// One shared snapshot feeds both the spinner and the rows on this tick.
+		const records = showProgress && !mainDriving ? getCachedRecords(this.agentDir) : undefined;
+		const busy = records ? descendantsOf(records, this.currentRunId).some((record) => !isTerminalStatus(record.status)) : false;
+		syncTerminalProgress(this.progress, this.tui.terminal, { showProgress, mainDriving, busy });
+		const lines = this.build(records);
 		const key = lines.join("\n");
 		if (key === this.lastKey) return;
 		this.lastKey = key;

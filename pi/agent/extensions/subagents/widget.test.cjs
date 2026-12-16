@@ -6,6 +6,16 @@ const os = require("node:os");
 const path = require("node:path");
 const { execSync } = require("node:child_process");
 
+// Generation-token read counter for the shared-cache refresh test. Installed
+// before jiti imports node:fs, which captures named function exports.
+let countGenerationReadsFor = null;
+let generationReadCount = 0;
+const realReadFileSync = fs.readFileSync;
+fs.readFileSync = function (...args) {
+	if (countGenerationReadsFor !== null && String(args[0]) === countGenerationReadsFor) generationReadCount++;
+	return realReadFileSync.apply(this, args);
+};
+
 function findPiRoot() {
 	if (process.env.PI_ROOT) return process.env.PI_ROOT;
 	// The managed install records its version; ~/.pi/agent/bin/pi is a shell
@@ -214,6 +224,54 @@ function check(name, cond, extra) {
 	check("poke rebuilds no rows", foot7.render(200).some((line) => line.includes("live")), JSON.stringify(foot7.render(200)));
 	foot7.dispose();
 	check("poked widget holds nothing to clear", ecalls.length === 3, JSON.stringify(ecalls));
+	// One shared cache lookup per refresh: progress and rows derive from the
+	// same snapshot, and a disabled or already-known progress state skips the
+	// subtree scan entirely.
+	{
+		const dirHits = fs.mkdtempSync(path.join(os.tmpdir(), "widget-"));
+		registry.saveRecord(dirHits, mkRec("hit-child", "2026-06-01T00:00:00.000Z"));
+		const generationPath = path.join(dirHits, "subagents", "runs", ".cache-generation");
+		const progressOn = new widget.SubagentStatusWidget({ requestRender() {} }, theme, dirHits, "me", {}, src(false));
+		countGenerationReadsFor = generationPath;
+		generationReadCount = 0;
+		try {
+			progressOn.invalidate();
+		} finally {
+			countGenerationReadsFor = null;
+		}
+		// One record-cache lookup plus the dismissal cache's own generation check.
+		check("widget refresh reads shared records once", generationReadCount === 2, `reads=${generationReadCount}`);
+		countGenerationReadsFor = generationPath;
+		generationReadCount = 0;
+		try {
+			progressOn.pokeProgress(true);
+		} finally {
+			countGenerationReadsFor = null;
+		}
+		check("known-busy progress poke skips the record cache", generationReadCount === 0, `reads=${generationReadCount}`);
+		progressOn.dispose();
+		const progressOff = new widget.SubagentStatusWidget({ requestRender() {} }, theme, dirHits, "me", {}, {
+			showTerminalProgress: () => false,
+			isMainDriving: () => false,
+		});
+		countGenerationReadsFor = generationPath;
+		generationReadCount = 0;
+		try {
+			progressOff.invalidate();
+		} finally {
+			countGenerationReadsFor = null;
+		}
+		check("disabled progress refresh still reads shared records once", generationReadCount === 2, `reads=${generationReadCount}`);
+		countGenerationReadsFor = generationPath;
+		generationReadCount = 0;
+		try {
+			progressOff.pokeProgress();
+		} finally {
+			countGenerationReadsFor = null;
+		}
+		check("disabled progress poke does not touch records", generationReadCount === 0, `reads=${generationReadCount}`);
+		progressOff.dispose();
+	}
 	const dismissed = registry.readRecords(dir).find((r) => r.runId === "bot");
 	registry.markFooterDismissed(dir, dismissed, "me", "dismissal-key");
 	check("dismissal sidecar persists the key",
