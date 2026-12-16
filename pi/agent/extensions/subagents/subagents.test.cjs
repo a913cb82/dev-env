@@ -1674,6 +1674,10 @@ function check(name, cond, extra) {
 		registry.saveRecord(checkAgentDir, mk("via-leaf", "via-mid", { rootRunId: "check-parent", name: "via-leaf", status: "running" }));
 		const viaCheck = await checkTool.execute("check-via", { targets: ["via-leaf"] }, undefined, undefined, {});
 		check("check shows a descendant's lineage", viaCheck.content[0].text.includes("via-leaf") && viaCheck.content[0].text.includes("via via-mid"), viaCheck.content[0].text);
+		const transcriptPath = path.join(sandbox, "sessions", "transcript-child.jsonl");
+		registry.saveRecord(checkAgentDir, mk("transcript-child", "check-parent", { rootRunId: "check-parent", name: "transcript-child", status: "completed", latestText: "transcript result", sessionFile: transcriptPath }));
+		const transcriptCheck = await checkTool.execute("check-transcript", { targets: ["transcript-child"] }, undefined, undefined, {});
+		check("check shows where to read the transcript", transcriptCheck.content[0].text.includes(`transcript ${transcriptPath}`), transcriptCheck.content[0].text);
 
 		// Control: a live parent keeps the result collectable (viewing
 		// read-only never claims).

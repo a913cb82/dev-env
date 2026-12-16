@@ -1218,7 +1218,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		name: "check_subagents",
 		label: "Check Subagents",
 		description:
-			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. The footer lists uncollected results. They hide after 10 minutes. To wait for running children, end your turn: completion notices wake you. Never sleep or poll.",
+			"Check your subagents without waiting. Omit targets to check all of them. check_subagents delivers each finished direct-child result once with its full body. Delivered results never repeat. Each row includes its transcript path when available. The footer lists uncollected results. They hide after 10 minutes. To wait for running children, end your turn: completion notices wake you. Never sleep or poll.",
 		promptSnippet: "Check subagent results",
 		promptGuidelines: [
 			"check_subagents never waits. To wait for running children, finish your turn: a completion notice wakes you when a child settles. Never sleep or poll.",
@@ -1269,7 +1269,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					const readOnly = record.parentRunId !== runtime!.runId
 						? descendantIds.has(record.runId) ? " · read-only descendant" : " · read-only"
 						: "";
-					const meta = `${record.model} · depth ${record.depth}/${record.maxDepth} · ${record.cwd}${record.runId ? ` · run ${shortId(record.runId)}` : ""}${readOnly}${record.parentRunId !== runtime!.runId ? ` · via ${senderName(record.parentRunId)}` : ""}${record.adoptedFrom ? ` · adopted from ${senderName(record.adoptedFrom)}` : ""}${readMeshOffline(agentDir, record.runId) ? " · mesh offline" : ""}`;
+					const transcript = record.sessionFile ? ` · transcript ${record.sessionFile}` : "";
+					const meta = `${record.model} · depth ${record.depth}/${record.maxDepth} · ${record.cwd}${record.runId ? ` · run ${shortId(record.runId)}` : ""}${transcript}${readOnly}${record.parentRunId !== runtime!.runId ? ` · via ${senderName(record.parentRunId)}` : ""}${record.adoptedFrom ? ` · adopted from ${senderName(record.adoptedFrom)}` : ""}${readMeshOffline(agentDir, record.runId) ? " · mesh offline" : ""}`;
 					return formatResult(record, meta);
 				});
 			const summary =

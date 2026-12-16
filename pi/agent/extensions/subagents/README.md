@@ -177,7 +177,7 @@ While subagents are outstanding, a passive footer lists them, indented by depth:
 ● test-runner · openai-codex/gpt-5.5 · running npm test
 ```
 
-A child disappears the moment its result is read by its direct parent via `check_subagents`. Grandchildren disappear when *their* parent reads them, not when the root inspects them. Non-direct rows always name their parent (`· via <name>`) so an orphaned run never looks like a promoted child once its parent is collected. Uncollected terminal rows hide once terminal over 10 minutes, same as in `check_subagents`. There is no interactive panel or transcript viewer: use `check_subagents` and the child's session file for history.
+A child disappears the moment its result is read by its direct parent via `check_subagents`. Grandchildren disappear when *their* parent reads them, not when the root inspects them. Non-direct rows always name their parent (`· via <name>`) so an orphaned run never looks like a promoted child once its parent is collected. Each `check_subagents` row includes its transcript path (`· transcript <path>`) when available. Uncollected terminal rows hide once terminal over 10 minutes, same as in `check_subagents`. There is no interactive panel or transcript viewer: use `check_subagents` and the child's session file for history.
 
 ## Registry maintenance
 
