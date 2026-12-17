@@ -2211,13 +2211,14 @@ function check(name, cond, extra) {
 	const previousResult = registry.readRecords(spawnAgentDir).find((r) => r.runId === rec1.runId);
 	const prevExecutionId = previousResult?.executionId;
 	check("finished child process is reaped", previousResult?.pid === undefined, String(previousResult?.pid));
-	// Settle lingers while a live descendant needs its pipes: an orphaned pi
-	// child exits(1) on its first stdout write (host output-guard), so reaping
-	// a settled parent with live children murders the subtree. Isolated dir:
-	// lingering fixtures must not pollute the shared spawn-agent counts.
+	// Settle waits while descendants run: the parent stays alive in a waiting
+	// state without notifying, can be woken in place by messages/child notices,
+	// and reaches terminal only after its subtree drains and it settles again.
+	// Isolated dir: lingering fixtures must not pollute the shared counts.
 	{
 		const lingerDir = path.join(sandbox, "linger");
-		const lingerCtx = { ...baseCtx(), agentDir: lingerDir };
+		const lingerSettledEvents = [];
+		const lingerCtx = { ...baseCtx(), agentDir: lingerDir, onSettled: (record) => lingerSettledEvents.push(`${record.runId}:${record.status}`) };
 		const lingerGate = newGateDir("linger-live");
 		const lingerParent = await withEnv({ FAKE_GATE_DIR: lingerGate }, async () => {
 			const record = await spawn.startSubagent({ task: "linger", name: "linger-parent" }, lingerCtx);
@@ -2225,25 +2226,44 @@ function check(name, cond, extra) {
 			return record;
 		});
 		registry.saveRecord(lingerDir, mk("linger-child", lingerParent.runId, { rootRunId: "parent", status: "running", depth: 2 }));
+		registry.saveRecord(lingerDir, mk("linger-grand", "linger-child", { rootRunId: "parent", status: "running", depth: 2 }));
 		releaseGate(lingerGate, lingerParent.runId, 1);
-		const lingering = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "completed");
-		check("settle lingers with live descendants", lingering?.status === "completed" && lingering?.pid !== undefined && registry.isProcessAlive(lingering?.pid),
-			JSON.stringify({ status: lingering?.status, pid: lingering?.pid }));
-		// A settled parent with live children is still alive: deliver over its live
+		const waiting = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "idle");
+		check("settle waits with live descendants without notifying",
+			waiting?.status === "idle" && waiting?.activity === "waiting for children" && waiting?.pid !== undefined && registry.isProcessAlive(waiting?.pid) && waiting?.finishedAt === undefined && lingerSettledEvents.length === 0,
+			JSON.stringify({ status: waiting?.status, activity: waiting?.activity, pid: waiting?.pid, finishedAt: waiting?.finishedAt, settled: lingerSettledEvents }));
+		const lingerPid = waiting?.pid;
+		// A waiting parent with live children is still alive: deliver over its live
 		// channel instead of killing and respawning it (killing would break the subtree).
-		const lingerPid = lingering?.pid;
-		const liveWake = await spawn.sendSubagentMessage(lingering, "wake again");
-		check("settled parent with live children accepts a live message", liveWake === "live", String(liveWake));
+		const liveWake = await spawn.sendSubagentMessage(waiting, "wake again");
+		check("waiting parent with live children accepts a live message", liveWake === "live", String(liveWake));
 		await waitGate(lingerGate, lingerParent.runId, 2);
 		releaseGate(lingerGate, lingerParent.runId, 2);
-		const woke = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "completed" && r.latestText === "steered: wake again");
-		check("settled parent runs the message in the same process", woke?.latestText === "steered: wake again" && woke?.pid === lingerPid, JSON.stringify({ text: woke?.latestText, pid: woke?.pid, before: lingerPid }));
-		// Draining the subtree reaps the idler via the exported helper.
+		const woke = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "idle" && r.latestText === "steered: wake again");
+		check("waiting parent runs the message in place and keeps waiting",
+			woke?.latestText === "steered: wake again" && woke?.pid === lingerPid && lingerSettledEvents.length === 0,
+			JSON.stringify({ text: woke?.latestText, pid: woke?.pid, before: lingerPid, settled: lingerSettledEvents }));
+		// Only the direct child finishing is not enough: the grandchild still runs.
 		registry.saveRecord(lingerDir, mk("linger-child", lingerParent.runId, { rootRunId: "parent", status: "completed", depth: 2 }));
+		const childDoneWake = await spawn.sendSubagentMessage(woke, "child done");
+		check("waiting parent accepts wake while grandchild runs", childDoneWake === "live", String(childDoneWake));
+		await waitGate(lingerGate, lingerParent.runId, 3);
+		releaseGate(lingerGate, lingerParent.runId, 3);
+		const stillWaiting = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "idle" && r.latestText === "steered: child done");
+		check("waiting parent still waits for a transitive descendant",
+			stillWaiting?.status === "idle" && stillWaiting?.activity === "waiting for children" && stillWaiting?.pid === lingerPid && lingerSettledEvents.length === 0,
+			JSON.stringify({ status: stillWaiting?.status, activity: stillWaiting?.activity, pid: stillWaiting?.pid, settled: lingerSettledEvents }));
+		registry.saveRecord(lingerDir, mk("linger-grand", "linger-child", { rootRunId: "parent", status: "completed", depth: 2 }));
 		spawn.reapOwnedIfDrained(lingerDir);
-		const reaped = await waitRecord(lingerDir, lingerParent.runId, (r) => r.pid === undefined || !registry.isProcessAlive(r.pid));
-		check("drained idle parent reaped", reaped?.pid === undefined || !registry.isProcessAlive(reaped?.pid),
-			JSON.stringify({ pid: reaped?.pid }));
+		check("drained waiting parent stays alive until it settles again", !!lingerPid && registry.isProcessAlive(lingerPid));
+		const finalWake = await spawn.sendSubagentMessage(stillWaiting, "children done");
+		check("waiting parent accepts wake after subtree drains", finalWake === "live", String(finalWake));
+		await waitGate(lingerGate, lingerParent.runId, 4);
+		releaseGate(lingerGate, lingerParent.runId, 4);
+		const finalSettled = await waitRecord(lingerDir, lingerParent.runId, (r) => r.status === "completed" && r.pid === undefined);
+		check("drained parent settles and notifies once",
+			finalSettled?.status === "completed" && finalSettled.latestText === "steered: children done" && lingerSettledEvents.length === 1 && lingerSettledEvents[0] === `${lingerParent.runId}:completed`,
+			JSON.stringify({ status: finalSettled?.status, text: finalSettled?.latestText, pid: finalSettled?.pid, settled: lingerSettledEvents }));
 	}
 	const terminalSend = await spawn.sendSubagentMessage(previousResult, "next result");
 	check("terminal send returns false (resume via fresh process)", terminalSend === false, String(terminalSend));
@@ -2583,6 +2603,118 @@ function check(name, cond, extra) {
 			} finally {
 				try { await scanTools.get("cancel_subagent")?.execute("scan-cancel", { target: "scan-child" }, undefined, undefined, scanCtx); } catch { /* cleanup */ }
 				await scanHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
+			}
+		});
+	}
+
+	// A child waiting on live descendants is not finished: the parent session
+	// must not receive a completion ping until the child itself is terminal.
+	{
+		const notifyDir = path.join(sandbox, "notify-waiting");
+		const notifyHandlers = new Map();
+		const notifyTools = new Map();
+		const notifySent = [];
+		await withEnv({
+			PI_CODING_AGENT_DIR: notifyDir,
+			PI_SUBAGENT_RUN_ID: "notify-root",
+			PI_SUBAGENT_ROOT_ID: "notify-root",
+		}, async () => {
+			subagentsExtension({
+				registerFlag: () => {},
+				on: (event, handler) => notifyHandlers.set(event, handler),
+				registerMessageRenderer: () => {},
+				registerCommand: () => {},
+				registerTool: (tool) => notifyTools.set(tool.name, tool),
+				getFlag: () => undefined,
+				getActiveTools: () => [],
+				getSettings: () => ({}),
+				sendMessage: (message) => { notifySent.push(message); },
+				sendUserMessage: () => {},
+			});
+			await notifyHandlers.get("session_start")({}, {
+				sessionManager: { getSessionId: () => "notify-root", getEntries: () => [], getBranch: () => [] },
+				cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false,
+			});
+			try {
+				registry.saveRecord(notifyDir, mk("notify-child", "notify-root", {
+					rootRunId: "notify-root", name: "notify-child", status: "idle", activity: "waiting for children",
+					latestText: "first turn output",
+				}));
+				registry.saveRecord(notifyDir, mk("notify-grand", "notify-child", {
+					rootRunId: "notify-root", name: "notify-grand", depth: 2, status: "thinking",
+				}));
+				notifyHandlers.get("agent_settled")();
+				await flushTimers();
+				await tick();
+				check("child waiting on descendants sends no parent ping", notifySent.length === 0, JSON.stringify(notifySent.map((m) => m.content)));
+				const waitingCheck = await notifyTools.get("check_subagents").execute("notify-check", { targets: ["notify-child"] }, undefined, undefined, {});
+				check("check shows waiting child as still running", waitingCheck.content[0].text.includes("still running: waiting for children"), waitingCheck.content[0].text);
+				registry.saveRecord(notifyDir, mk("notify-grand", "notify-child", {
+					rootRunId: "notify-root", name: "notify-grand", depth: 2, status: "completed",
+					latestText: "grand final", finishedAt: new Date().toISOString(),
+				}));
+				registry.saveRecord(notifyDir, mk("notify-child", "notify-root", {
+					rootRunId: "notify-root", name: "notify-child", status: "completed",
+					latestText: "child final", finishedAt: new Date().toISOString(),
+				}));
+				notifyHandlers.get("agent_settled")();
+				await until(() => notifySent.length >= 1);
+				check("parent pinged once child finally completes",
+					notifySent.length === 1 && notifySent[0].content.includes("notify-child") && !notifySent[0].content.includes("child final") && !notifySent[0].content.includes("grand final"),
+					JSON.stringify(notifySent.map((m) => m.content)));
+			} finally {
+				await notifyHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
+			}
+		});
+	}
+
+	// An orphan subagent that finished its own turn while descendants still run
+	// must stay nonterminal (waiting) instead of self-finalizing early.
+	{
+		const orphanDir = path.join(sandbox, "orphan-waiting");
+		const orphanHandlers = new Map();
+		await withEnv({
+			PI_CODING_AGENT_DIR: orphanDir,
+			PI_SUBAGENT_RUN_ID: "orphan-wait",
+			PI_SUBAGENT_ROOT_ID: "orphan-wait",
+			PI_SUBAGENT_DEPTH: "1",
+		}, async () => {
+			subagentsExtension({
+				registerFlag: () => {},
+				on: (event, handler) => orphanHandlers.set(event, handler),
+				registerMessageRenderer: () => {},
+				registerCommand: () => {},
+				registerTool: () => {},
+				getFlag: () => undefined,
+				getActiveTools: () => [],
+				getSettings: () => ({}),
+				sendMessage: () => {},
+				sendUserMessage: () => {},
+			});
+			await orphanHandlers.get("session_start")({}, {
+				sessionManager: { getSessionId: () => "orphan-wait", getEntries: () => [], getBranch: () => [] },
+				cwd: sandbox, isProjectTrusted: () => false, mode: "rpc", hasUI: false,
+			});
+			try {
+				registry.saveRecord(orphanDir, mk("orphan-parent", "orphan-parent", {
+					rootRunId: "orphan-wait", name: "orphan-parent", status: "failed", finishedAt: new Date().toISOString(),
+				}));
+				registry.saveRecord(orphanDir, mk("orphan-wait", "orphan-parent", {
+					rootRunId: "orphan-wait", name: "orphan-wait", depth: 1, status: "thinking",
+				}));
+				registry.saveRecord(orphanDir, mk("orphan-grand", "orphan-wait", {
+					rootRunId: "orphan-wait", name: "orphan-grand", depth: 2, status: "running",
+				}));
+				await orphanHandlers.get("agent_before_settle")({
+					outcome: "completed",
+					context: { contextMessages: [{ role: "assistant", content: [{ type: "text", text: "first turn done" }] }] },
+				});
+				await flushTimers();
+				await tick();
+				const held = registry.readRecords(orphanDir).find((r) => r.runId === "orphan-wait");
+				check("orphan with live descendants does not finalize early", held?.status === "thinking" && !held?.finishedAt, JSON.stringify({ status: held?.status, finishedAt: held?.finishedAt, latestText: held?.latestText }));
+			} finally {
+				await orphanHandlers.get("session_shutdown")?.({ reason: "quit" }, { mode: "rpc" });
 			}
 		});
 	}
@@ -3075,11 +3207,13 @@ function check(name, cond, extra) {
 	const raceFinal = await waitRecord(spawnAgentDir, raceRec.runId, (r) => ["completed", "failed", "cancelled"].includes(r.status));
 	check("cancelled child stays cancelled", raceFinal && raceFinal.status === "cancelled", raceFinal && raceFinal.status);
 
-	// Settle leaves live descendants running: they self-report on completion and
-	// wake their parent with the result (see self-report.ts).
+	// Settle waits for live descendants and notifies only after they drain and
+	// the parent settles again. A terminal parent then resumes from transcript.
 	const lingerGate = newGateDir("linger-parent");
+	const lingerSettled = [];
+	const lingerSpawnCtx = { ...baseCtx(), onSettled: (record) => lingerSettled.push(`${record.runId}:${record.status}`) };
 	const lingerParent = await withEnv({ FAKE_GATE_DIR: lingerGate }, async () => {
-		const rec = await spawn.startSubagent({ task: "linger parent", name: "linger-parent" }, baseCtx());
+		const rec = await spawn.startSubagent({ task: "linger parent", name: "linger-parent" }, lingerSpawnCtx);
 		await waitGate(lingerGate, rec.runId, 1);
 		return rec;
 	});
@@ -3091,17 +3225,30 @@ function check(name, cond, extra) {
 		startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
 	});
 	releaseGate(lingerGate, lingerParent.runId, 1);
-	const lingerSettled = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "completed");
+	const lingerWaiting = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "idle");
 	const lingerSurvivor = registry.readRecords(spawnAgentDir).find((r) => r.runId === "linger-grand");
-	check("settled parent leaves its live grandchild running", lingerSettled?.status === "completed" && lingerSurvivor?.status === "thinking" && lingerSurvivor?.resultsDelivered !== true,
-		JSON.stringify({ parent: lingerSettled?.status, grand: lingerSurvivor?.status, delivered: lingerSurvivor?.resultsDelivered }));
+	check("waiting parent leaves its live grandchild running",
+		lingerWaiting?.status === "idle" && lingerWaiting?.activity === "waiting for children" && lingerSurvivor?.status === "thinking" && lingerSurvivor?.resultsDelivered !== true && lingerSettled.length === 0,
+		JSON.stringify({ parent: lingerWaiting?.status, activity: lingerWaiting?.activity, grand: lingerSurvivor?.status, delivered: lingerSurvivor?.resultsDelivered, settled: lingerSettled }));
+	let resumeWhileWaitingError = "";
+	try { await spawn.resumeSubagent(lingerWaiting, "resume lingered", baseCtx()); } catch (error) { resumeWhileWaitingError = String(error?.message ?? error); }
+	check("waiting parent cannot be resumed as terminal", /still running/i.test(resumeWhileWaitingError), resumeWhileWaitingError);
+	// Complete the grandchild and wake the waiting parent; it settles terminal.
+	registry.saveRecord(spawnAgentDir, { ...registry.readRecords(spawnAgentDir).find((r) => r.runId === "linger-grand"), status: "completed", finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+	const lingerWake = await spawn.sendSubagentMessage(lingerWaiting, "finish after drain");
+	check("drained waiting parent accepts live wake", lingerWake === "live", String(lingerWake));
+	await waitGate(lingerGate, lingerParent.runId, 2);
+	releaseGate(lingerGate, lingerParent.runId, 2);
+	const lingerSettledRecord = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "completed");
+	check("waiting parent completes once descendants drain",
+		lingerSettledRecord?.status === "completed" && lingerSettled.length === 1 && lingerSettled[0] === `${lingerParent.runId}:completed`,
+		lingerSettledRecord && `${lingerSettledRecord.status} :: ${JSON.stringify(lingerSettled)}`);
 	// Resuming a settled parent starts fresh from the transcript instead of throwing.
-	const lingerExecBefore = lingerSettled.executionId;
-	await spawn.resumeSubagent(lingerSettled, "resume lingered", baseCtx());
+	const lingerExecBefore = lingerSettledRecord.executionId;
+	await spawn.resumeSubagent(lingerSettledRecord, "resume lingered", baseCtx());
 	const lingerResumed = await waitRecord(spawnAgentDir, lingerParent.runId, (r) => r.status === "completed" && r.executionId !== lingerExecBefore);
 	check("settled parent resumes from transcript", lingerResumed?.status === "completed" && lingerResumed.executionId !== lingerExecBefore, lingerResumed && `${lingerResumed.status} ${lingerResumed.executionId === lingerExecBefore}`);
 	await spawn.terminateOwnedSubagents([lingerParent.runId]);
-	registry.saveRecord(spawnAgentDir, { ...registry.readRecords(spawnAgentDir).find((r) => r.runId === "linger-grand"), status: "completed", finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
 
 	// Without live descendants the settled process is still reaped immediately.
 	const loneParent = await spawn.startSubagent({ task: "lone", name: "lone-parent" }, baseCtx());
@@ -3128,27 +3275,30 @@ function check(name, cond, extra) {
 		try { await spawn.startSubagent({ task: "nameless task" }, p6Ctx("p6-root")); }
 		catch (error) { namelessError = String((error && error.message) || error); }
 		check("spawn without a name is rejected", /name is required/i.test(namelessError), namelessError);
-		// Settle cancels live descendants instead of orphaning them (worker2 regression:
-		// the reaped owner's monitor died and the orphan rotted into a fake failure).
+		// Settle waits for live descendants instead of cancelling or notifying:
+		// children keep running, and only the drained final settle notifies.
 		const settleGate = newGateDir("phase6-settle");
+		const settleEvents6 = [];
 		const settleParent = await withEnv({ FAKE_GATE_DIR: settleGate }, async () => {
-			const rec = await spawn.startSubagent({ task: "settle parent", name: "settle-parent" }, p6Ctx("p6-root"));
+			const rec = await spawn.startSubagent({ task: "settle parent", name: "settle-parent" }, { ...p6Ctx("p6-root"), onSettled: (row) => settleEvents6.push(`${row.runId}:${row.status}`) });
 			await waitGate(settleGate, rec.runId, 1);
 			return rec;
 		});
 		registry.saveRecord(phase6Dir, mk("p6-child", settleParent.runId, { rootRunId: "p6-root", status: "running", depth: 1 }));
 		registry.saveRecord(phase6Dir, mk("p6-grand", "p6-child", { rootRunId: "p6-root", status: "running", depth: 2 }));
 		releaseGate(settleGate, settleParent.runId, 1);
-		const settled = await waitRecord(phase6Dir, settleParent.runId, (row) => registry.isTerminalStatus(row.status));
-		check("settle parent completes", settled?.status === "completed", `${settled?.status} :: ${settled?.error}`);
-		// The live subtree survives the settle: grandchildren keep running
-		// and self-report when they finish (no cancellation, no pre-delivery).
+		const waiting6 = await waitRecord(phase6Dir, settleParent.runId, (row) => row.status === "idle");
+		check("settle parent waits without notifying",
+			waiting6?.status === "idle" && waiting6?.activity === "waiting for children" && settleEvents6.length === 0,
+			waiting6 && `${waiting6.status} :: ${JSON.stringify(settleEvents6)}`);
+		// The live subtree survives the wait: children keep running.
 		const survivorChild = registry.readRecords(phase6Dir).find((row) => row.runId === "p6-child");
 		const survivorGrand = registry.readRecords(phase6Dir).find((row) => row.runId === "p6-grand");
-		check("live child survives the parent settle", survivorChild?.status === "running" && survivorChild?.resultsDelivered !== true,
+		check("live child survives the parent wait", survivorChild?.status === "running" && survivorChild?.resultsDelivered !== true,
 			JSON.stringify({ status: survivorChild?.status, delivered: survivorChild?.resultsDelivered }));
-		check("live grandchild survives the parent settle", survivorGrand?.status === "running" && !/settled/i.test(survivorGrand?.error ?? ""),
+		check("live grandchild survives the parent wait", survivorGrand?.status === "running" && !/settled/i.test(survivorGrand?.error ?? ""),
 			JSON.stringify({ status: survivorGrand?.status, error: survivorGrand?.error }));
+		await spawn.terminateOwnedSubagents([settleParent.runId]);
 	}
 
 	// --- reload auto-resume: /reload interrupts live children, the fresh runtime restarts them from their transcripts ---
@@ -3372,12 +3522,13 @@ function check(name, cond, extra) {
 		// Teardown of a settled session spares its live subtree: the harness
 		// reaps finished sessions, and grandchildren self-report and wake
 		// their parent. Teardown of a live session still cancels everything.
-		for (const [name, session, ownStatus, wantGrand] of [
-			["settled", "teardown-child", "completed", "running"],
-			["live", "teardown-live-child", "running", "cancelled"],
+		for (const [name, session, ownStatus, wantGrand, ownActivity] of [
+			["settled", "teardown-child", "completed", "running", undefined],
+			["waiting", "teardown-wait-child", "idle", "running", "waiting for children"],
+			["live", "teardown-live-child", "running", "cancelled", undefined],
 		]) {
 			const agentDir = rlUse(`teardown-${name}`);
-			registry.saveRecord(agentDir, mk(session, "root", { rootRunId: "root", status: ownStatus }));
+			registry.saveRecord(agentDir, mk(session, "root", { rootRunId: "root", status: ownStatus, ...(ownActivity ? { activity: ownActivity } : {}) }));
 			registry.saveRecord(agentDir, mk(`teardown-grand-${name}`, session, { rootRunId: "root", status: "running", depth: 2 }));
 			const prevRunId = process.env.PI_SUBAGENT_RUN_ID;
 			process.env.PI_SUBAGENT_RUN_ID = session;

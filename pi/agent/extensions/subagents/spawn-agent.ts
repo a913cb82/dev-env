@@ -168,17 +168,17 @@ export type SubagentSendChannel = "live" | "starting" | "mesh";
  * the current tool call, `followUp` waits for settle, `interrupt` stops the
  * tool call first. A mesh interrupt travels as its own envelope: the
  * receiver aborts its own turn. Scope (ancestor senders only) is checked
- * by the caller. A completed/cancelled child with a live process (a settled
- * parent lingering with children) accepts messages as a new turn; only a
- * failed child returns false (the caller forwards to its parent), and an
- * unreachable child with no process returns false so the caller resumes it
- * from transcript (or parks it when queued/starting). */
+ * by the caller. A waiting parent (idle for live descendants), or a
+ * completed/cancelled child whose process is still alive, accepts messages
+ * as a new turn; only a failed child returns false (the caller forwards to
+ * its parent), and an unreachable child with no process returns false so the
+ * caller resumes it from transcript (or parks it when queued/starting). */
 export async function sendSubagentMessage(record: AgentRecord, message: string, signal?: AbortSignal, mode: SubagentMessageMode = "steer", sender?: MeshSender): Promise<SubagentSendChannel | "stopped" | false> {
 	if (signal?.aborted) throw new Error("Subagent message was aborted");
 	mode = normalizeMessageMode(mode);
-	// Failed runs cannot receive (callers forward to their parent); completed and
-	// cancelled runs can be woken in place while their process is alive, or
-	// resumed from transcript when it is gone.
+	// Failed runs cannot receive (callers forward to their parent); waiting
+	// parents and completed/cancelled runs can be woken in place while their
+	// process is alive; terminal runs resume from transcript when it is gone.
 	if (record.status === "failed") return false;
 	// Interrupt stops the tool call first, then prompts the message as a new
 	// turn: real pi abort ends the whole run, so a steer queued before abort is
@@ -618,7 +618,7 @@ export function subtreeDrained(agentDir: string, runId: string): boolean {
 }
 
 /** Reap owned processes of terminal runs whose subtree fully drained.
- * Runs with live descendants linger with pipes open (see the settle site).
+ * Waiting runs are nonterminal and keep their pipes open (see the settle site).
  * Idempotent: owned.terminate memoizes, and closed handles leave the map. */
 export function reapOwnedIfDrained(agentDir: string): void {
 	let all: AgentRecord[];
@@ -895,6 +895,22 @@ async function runSubagentProcess(
 	const settle = (status: AgentRecord["status"], detail?: string) => {
 		clearFlushTimer();
 		if (diskCancelled()) status = "cancelled";
+		// A completed turn with live descendants is only waiting on them, not
+		// finished: stay nonterminal and silent so the parent is not notified
+		// early. Child completion pings wake this run in place; when its own
+		// next turn settles with the subtree drained, it becomes terminal and
+		// notifies normally. Failed/cancelled runs cannot wait (a failed run
+		// cannot receive; cancellation already stopped the subtree).
+		if (status === "completed" && !subtreeDrained(context.agentDir, record.runId)) {
+			record.status = "idle";
+			record.activity = "waiting for children";
+			record.currentTool = undefined;
+			record.error = undefined;
+			record.finishedAt = undefined;
+			record.updatedAt = new Date().toISOString();
+			publish();
+			return;
+		}
 		record.status = status;
 		record.activity = status;
 		record.currentTool = undefined;
@@ -903,9 +919,6 @@ async function runSubagentProcess(
 		record.updatedAt = record.finishedAt;
 		publish();
 		fireSettled(context, record);
-		// A live subtree keeps running: grandchildren outlive this settle and
-		// report their own completion (see self-report.ts). Explicit
-		// cancellation still takes the whole subtree via cancelSubagent.
 	};
 
 	try {
@@ -1115,7 +1128,8 @@ async function runSubagentProcess(
 					}
 					// prompt + streamingBehavior IS pi-native steering/follow-up while
 					// the child streams (session queues via steer()/followUp()). A
-					// settled-but-lingering session takes the prompt as a new turn.
+					// waiting or settled-but-lingering session takes the prompt as a
+					// new turn.
 					await send({ type: "prompt", message, streamingBehavior }, { signal });
 				});
 				messageQueue = result.catch(() => {});
@@ -1231,14 +1245,14 @@ async function runSubagentProcess(
 					initialSettled = true;
 					resolveInitial();
 				}
-				// Reap on drain, not on settle: a settled run with live descendants
-				// lingers with pipes open, because an orphaned pi child exits(1)
+				// Reap on drain, not on wait: a run waiting for live descendants
+				// keeps its pipes open, because an orphaned pi child exits(1)
 				// on its first stdout write (host output-guard) and no wake chain
-				// can survive that. While lingering it stays a live target: the
-				// handle is kept so messages and notifications wake the same
+				// can survive that. While waiting it stays a live target: the
+				// handle is kept so messages and child notices wake the same
 				// session instead of killing it and orphaning its subtree.
-				// reapOwnedIfDrained reaps it once the subtree drains; shutdown
-				// still terminates everything at quit.
+				// reapOwnedIfDrained reaps terminal runs once the subtree drains;
+				// shutdown still terminates everything at quit.
 				if (subtreeDrained(context.agentDir, record.runId)) {
 					if (liveChildren.get(record.runId) === liveChild) liveChildren.delete(record.runId);
 					try {

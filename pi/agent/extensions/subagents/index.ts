@@ -24,6 +24,7 @@ import {
 	hideUncollectedRow,
 	isProcessAlive,
 	isTerminalStatus,
+	isWaitingForChildren,
 	listFooterDismissed,
 	listReloadInterrupted,
 	markFooterDismissed,
@@ -819,10 +820,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		scheduleDelivery();
 	};
 	// Self-reported completion: a live parent process owns our monitor (even
-	// when its session settled with live children), so our settle reaches it
-	// normally. Only an orphan — failed/crashed parent or a dead parent
-	// process — must finalize its own record and wake the nearest healthy
-	// ancestor (see self-report.ts). The root session is never a subagent run.
+	// when its session finished its own turn and waits for live children), so
+	// our terminal settle reaches it normally. Only an orphan — failed/crashed
+	// parent or a dead parent process — must finalize its own record and wake
+	// the nearest healthy ancestor (see self-report.ts). The root session is
+	// never a subagent run.
 	const handleOwnSettle = async (event: SettleEventLike): Promise<void> => {
 		try {
 			if (!runtime) return;
@@ -842,6 +844,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				if (!parent.pid || isProcessAlive(parent.pid)) return;
 			}
 			const summary = summarizeSettleEvent(event);
+			// A completed turn with live descendants is waiting, not finished:
+			// do not finalize or notify anyone until the subtree drains and this
+			// session wakes to settle again.
+			if (summary.status === "completed" && descendantsOf(rows, runId).some((record) => !isTerminalStatus(record.status))) return;
 			if (finalizeOwnRun(agentDir, runId, summary) !== "written") return;
 			// Notify the root (best effort); an offline root sees the finalized
 			// record when it next starts or checks.
@@ -1074,12 +1080,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		// A finished session being reaped (harness teardown after settle) leaves
 		// its live subtree alone: grandchildren outlive their parents and
 		// self-report, so cancelling here would murder work the wake chain
-		// was built to save. Reload marks + restarts everything below; any
-		// other teardown of a live (or root) session still cancels the tree.
+		// was built to save. A waiting parent (idle waiting for children) is
+		// equally finished with its own turn and keeps its subtree. Reload
+		// marks + restarts everything below; any other teardown of a live (or
+		// root) session still cancels the tree.
 		const shutdownRuntime = runtime;
 		const ownId = process.env.PI_SUBAGENT_RUN_ID;
 		const own = ownId ? readRecords(agentDir).find((candidate) => candidate.runId === shutdownRuntime.runId) : undefined;
-		const spareLiveTree = (event as { reason?: string } | undefined)?.reason !== "reload" && !!own && isTerminalStatus(own.status);
+		const spareLiveTree = (event as { reason?: string } | undefined)?.reason !== "reload" && !!own && (isTerminalStatus(own.status) || isWaitingForChildren(own));
 		const records = descendantsOf(getCachedRecords(agentDir), shutdownRuntime.runId);
 		const byId = new Map(records.map((record) => [record.runId, record]));
 		// Ancestors of non-terminal runs are still needed as their pipes/monitor

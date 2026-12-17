@@ -28,6 +28,11 @@ export function isTerminalStatus(status: AgentStatus): boolean {
 	return TERMINAL.has(status);
 }
 
+/** True while a run finished its own turn but still waits for live descendants. */
+export function isWaitingForChildren(record: Pick<AgentRecord, "status" | "activity">): boolean {
+	return record.status === "idle" && record.activity === "waiting for children";
+}
+
 export function registryDir(agentDir: string): string {
 	return join(agentDir, "subagents", "runs");
 }

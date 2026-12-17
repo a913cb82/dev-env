@@ -6,14 +6,15 @@ export { shouldSkipOwnerWrite } from "./registry.ts";
 
 /** Self-reported completion for orphaned subagents.
  *
- * A healthy parent process owns our monitor, even when its session has settled
- * (a settled parent with live descendants lingers, and its monitor keeps
- * waking it when direct children finish). Only when that parent cannot
+ * A healthy parent process owns our monitor, even when its session finished
+ * its own turn and waits for live descendants (it stays alive and its monitor
+ * wakes it when direct children finish). Only when that parent cannot
  * receive — failed/crashed or its process is gone — does no live monitor own
- * this turn. Then the session finalizes its own record at settle and wakes
- * the nearest healthy ancestor (or resumes a settled parent from transcript,
- * because process liveness is only an optimisation, never part of the
- * semantics). Ownership and claiming never move.
+ * this turn. Then the session finalizes its own record at its terminal settle
+ * (never while descendants still run) and wakes the nearest healthy ancestor
+ * (or resumes a settled parent from transcript, because process liveness is
+ * only an optimisation for terminal runs, never part of the semantics).
+ * Ownership and claiming never move.
  */
 
 export type SelfSettleStatus = "completed" | "failed" | "cancelled";
@@ -126,10 +127,10 @@ export interface WakeDeps {
 
 /** Wake a settled parent with our result notification. The parent resumes
  * from its transcript (same run, same owner) and collects our already
- * finalized record. Liveness, not status, decides: a settled-but-lingering
- * parent owns its turn (its monitor and mesh server are up, so the owner
- * path delivers), and resuming it too would run two writers on one session.
- * Only a settled parent with no live process is resumed. */
+ * finalized record. Liveness, not status, decides: a waiting or
+ * settled-but-lingering parent owns its turn (its monitor and mesh server are
+ * up, so the owner path delivers), and resuming it too would run two writers
+ * on one session. Only a terminal parent with no live process is resumed. */
 export async function maybeWakeParent(deps: WakeDeps): Promise<"resumed" | "parent-live" | "forwarded" | "offline" | "no-parent" | "missing" | "gate-full" | "resume-failed"> {
 	const rows = readRecords(deps.agentDir);
 	const own = rows.find((record) => record.runId === deps.ownRunId);
