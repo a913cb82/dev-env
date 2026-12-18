@@ -17,7 +17,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { MarkdownSlot } from "./line.js";
-import { extractThinkingRuns, extractThinkingText, hasProseAfterThinking, hasProseBeforeThinking, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, sessionContextEntries, thinkingPreview } from "./logic.js";
+import { extractThinkingRuns, extractThinkingText, hasAssistantStopNotice, hasProseAfterThinking, hasProseBeforeThinking, hasThinkingText, hasVisibleText, isPartialSafeToDetach, isSafeToDetach, sessionContextEntries, thinkingPreview } from "./logic.js";
 import { isDetachEnabled, isHiddenThinking } from "./settings.js";
 import { clearPartialDetachedRow, findStreamingRow, hasVisibleProse, isCollapseManagedLabel, isThinkingRow, restoreThinkingLabel, setPartialDetachedRow, setRowLiveHosted, setStandaloneThinking, walkerTui } from "./labels.js";
 import { isHiddenThinkingRegion, isSpacerLike } from "./tree.js";
@@ -508,13 +508,17 @@ function collectOrdered(
   // prose marker first made a mixed row's own marker look like a boundary
   // between an earlier tool and its thinking, so a thinking that arrived
   // AFTER the tools could not attach backward and stood alone instead.
+  const stopNotice = hasAssistantStopNotice(
+    (node as { lastMessage?: { content?: unknown; stopReason?: unknown } | null }).lastMessage,
+  );
   if (isThinkingRow(node)) {
     out.push({ kind: "thinking", parent, row: node });
-    if (hasVisibleProse(node)) out.push({ kind: "visible" });
+    if (hasVisibleProse(node) || stopNotice) out.push({ kind: "visible" });
     return;
   }
-  // Prose-only rows are boundaries for everything around them.
-  if (hasVisibleProse(node)) out.push({ kind: "visible" });
+  // Prose-only rows (and visible stop lines) are boundaries for everything
+  // around them.
+  if (hasVisibleProse(node) || stopNotice) out.push({ kind: "visible" });
   // The extension's own run containers: tagged with the run's toolCallIds
   // (they expose no toolCallId of their own). Every id shares the
   // container's index — neighbors and anchors only need the position.
@@ -577,7 +581,10 @@ function messageVisibleToUser(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
   const role = (message as { role?: unknown }).role;
   if (role === "user") return true;
-  if (role === "assistant") return hasVisibleText((message as { content?: unknown }).content);
+  if (role === "assistant") {
+    return hasVisibleText((message as { content?: unknown }).content) ||
+      hasAssistantStopNotice(message as { content?: unknown; stopReason?: unknown });
+  }
   return false;
 }
 
@@ -929,7 +936,10 @@ function isEntryVisible(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
   const role = (message as { role?: unknown }).role;
   if (role === "user") return true;
-  if (role === "assistant") return hasVisibleText((message as { content?: unknown }).content);
+  if (role === "assistant") {
+    return hasVisibleText((message as { content?: unknown }).content) ||
+      hasAssistantStopNotice(message as { content?: unknown; stopReason?: unknown });
+  }
   return false;
 }
 
@@ -1017,7 +1027,8 @@ function segmentClear(index: DetachIndex, thinkIdx: number, thinkMsg: unknown, t
   const ci = index.toolEntryIdx.get(toolCallId);
   // Forward attach = the tool comes at or after the thinking's message.
   const forward = mountedAt !== undefined ? mountedAt >= thinkIdx : (ti !== undefined && ci !== undefined && ci >= ti);
-  if (forward && hasProseAfterThinking(thinkMsg)) return false;
+  if (forward && (hasProseAfterThinking(thinkMsg) ||
+      hasAssistantStopNotice(thinkMsg as { content?: unknown; stopReason?: unknown }))) return false;
   // Backward attach would put the thinking above prose that actually came
   // before it (Pi renders content in order). Forward/next-run attachment is
   // still correct: that block sits below the prose.

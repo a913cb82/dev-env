@@ -1,7 +1,7 @@
 // Tool-run registry: which adjacent tool calls share one rendered component,
 // and where runs are split. See index.ts for the behaviour this implements.
 import type { Box, Component } from "@earendil-works/pi-tui";
-import { hasLeadingVisibleContent, isVisibleMessage } from "./logic.js";
+import { hasAssistantStopNotice, hasLeadingVisibleContent, isVisibleMessage } from "./logic.js";
 
 export interface CollapseState {
   count?: number;
@@ -74,6 +74,9 @@ export interface TraceEntry extends CollapseSlots {
   turnSeq: number;
   // Created while a history rebuild was in progress (never a live turn).
   history?: boolean;
+  /** This tool component's invalidate handle, kept so a run split can give
+   *  the new owner its own repaint path. */
+  invalidate?: () => void;
 }
 
 export type TimingSrc = "pi" | "history" | "fallback";
@@ -1029,6 +1032,85 @@ export function traceOnMessageUpdate(event: unknown): void {
     if (!hasLeadingVisibleContent(message as { role?: unknown; content?: unknown })) return;
     visibleBumpSeq = messageSeq;
     traceSoftBoundary("leading-content");
+  } catch {
+    // Cosmetic only.
+  }
+}
+
+/** Move the traced tools named by a length-truncated assistant message out
+ *  of any run they share with earlier tools. Pi renders the truncation
+ *  notice inside the assistant row, above this message's own tool
+ *  components, so those rows belong in a block after it. Returns true when
+ *  at least one traced tool was found (the message's tools still merge with
+ *  later tool-only turns below the notice). */
+function splitLengthTools(message: { content?: unknown }): boolean {
+  const content = message.content;
+  if (!Array.isArray(content)) return false;
+  const ownIds: string[] = [];
+  const seen = new Set<string>();
+  for (const block of content) {
+    const part = block as { type?: unknown; id?: unknown } | null | undefined;
+    if (part?.type !== "toolCall" || typeof part.id !== "string" || !part.id) continue;
+    if (seen.has(part.id) || !traceEntries.has(part.id)) continue;
+    seen.add(part.id);
+    ownIds.push(part.id);
+  }
+  if (ownIds.length === 0) return false;
+  const ownSet = new Set(ownIds);
+  const byRun = new Map<number, string[]>();
+  for (const id of ownIds) {
+    const entry = traceEntries.get(id)!;
+    const ids = byRun.get(entry.runId) ?? [];
+    ids.push(id);
+    byRun.set(entry.runId, ids);
+  }
+  let target: number | undefined;
+  for (const [oldRun, ids] of byRun) {
+    const members = traceRuns.get(oldRun) ?? [];
+    const shared = members.some((id) => !ownSet.has(id));
+    if (!shared) {
+      if (traceRunId === oldRun) target = oldRun;
+      continue;
+    }
+    const runId = allocRunId();
+    const moveSet = new Set(ids);
+    const remaining = members.filter((id) => !moveSet.has(id));
+    if (remaining.length > 0) traceRuns.set(oldRun, remaining);
+    else traceRuns.delete(oldRun);
+    if (remaining.length === 0) {
+      traceOwnerPoke.delete(oldRun);
+      runOpen.delete(oldRun);
+    }
+    for (const id of ids) traceEntries.get(id)!.runId = runId;
+    traceRuns.set(runId, [...ids]);
+    const first = traceEntries.get(ids[0]!);
+    runTurnSeq.set(runId, Math.max(hardBoundarySeq, first?.turnSeq ?? 0));
+    if (typeof first?.invalidate === "function") traceOwnerPoke.set(runId, first.invalidate);
+    bumpRun(oldRun);
+    bumpRun(runId);
+    if (traceRunId === oldRun) target = runId;
+  }
+  if (target !== undefined) traceRunId = target;
+  return true;
+}
+
+/** A finished assistant message whose stop line is visible (tool-less
+ *  error/abort, or a length notice) is a transcript block, not a tool row:
+ *  the next tool must start a fresh run below it. A length-truncated message
+ *  with its own tool calls keeps those tools together below the notice. */
+export function traceOnMessageEnd(event: unknown): void {
+  try {
+    const message = (event as { message?: { role?: unknown; stopReason?: unknown; content?: unknown } })?.message;
+    if (!message || typeof message !== "object" || message.role !== "assistant") return;
+    if (!hasAssistantStopNotice(message)) return;
+    const stop = typeof message.stopReason === "string" && message.stopReason ? message.stopReason : "stop";
+    if (stop === "length" && splitLengthTools(message)) {
+      const at = traceRunId;
+      boundaryReasons.push(`assistant-${stop}#${at}`);
+      if (boundaryReasons.length > 8) boundaryReasons.shift();
+      return;
+    }
+    traceBoundary(`assistant-${stop}`);
   } catch {
     // Cosmetic only.
   }

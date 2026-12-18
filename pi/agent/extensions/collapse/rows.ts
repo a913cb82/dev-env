@@ -955,6 +955,7 @@ export function collapseTool(
       }
       const changed = traceSync(entry, args, context);
       backfillRendererTiming(context?.state, entry);
+      if (typeof context?.invalidate === "function") entry.invalidate = context.invalidate;
       const currentRun = traceEntries.get(entry.id)?.runId ?? entry.runId;
       if (changed && traceOwnerId(currentRun) !== entry.id) scheduleRunPoke(currentRun);
       // Only the owner's invalidate should drive run repaints; a non-owner
@@ -1015,7 +1016,10 @@ export function collapseTool(
       const state = (context?.state ?? {}) as CollapseSlots;
       if (state.count !== count) state.count = count;
       const changed = entry ? traceSync(entry, context?.args, context, count, result) : false;
-      if (entry) backfillRendererTiming(context?.state, entry);
+      if (entry) {
+        backfillRendererTiming(context?.state, entry);
+        if (typeof context?.invalidate === "function") entry.invalidate = context.invalidate;
+      }
       if (changed && entry) {
         // A result renderer runs INSIDE ToolExecutionComponent.updateDisplay.
         // Calling invalidate() here re-enters updateDisplay before it has

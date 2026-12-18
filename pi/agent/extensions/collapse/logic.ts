@@ -746,19 +746,44 @@ export function extractThinkingText(message: {
   return runs.join("\n\n");
 }
 
+/** True when Pi's AssistantMessageComponent draws its own stop notice below
+ *  the message content: the truncation line for `length` (always, even with
+ *  tool calls), or the error/abort line when the message carries no tool
+ *  calls (tool-bearing error messages put that text on the tool rows
+ *  instead). Those lines are transcript-visible blocks, so a run must not
+ *  merge tools across them. */
+export function hasAssistantStopNotice(message: {
+  content?: unknown;
+  stopReason?: unknown;
+} | null | undefined): boolean {
+  if (!message || typeof message !== "object") return false;
+  const stop = message.stopReason;
+  if (stop === "length") return true;
+  if (stop !== "aborted" && stop !== "error") return false;
+  const content = message.content;
+  const hasToolCalls = Array.isArray(content) &&
+    content.some((block) => (block as { type?: unknown } | null | undefined)?.type === "toolCall");
+  return !hasToolCalls;
+}
+
 /** Does anything visible render ABOVE this message's first tool call?
  *  Only visible prose/custom text counts: hidden thinking renders as a
  *  one-line label that detach absorbs into the run, so it must never split
- *  it. Content after the first tool call renders below the rows and does
- *  not split them. */
+ *  it. A visible stop notice (length, or a tool-less error/abort line)
+ *  renders below the content but still above anything this message names
+ *  next, so it splits too. Content after the first tool call renders below
+ *  the rows and does not split them. */
 export function hasLeadingVisibleContent(message: {
   role?: unknown;
   content?: unknown;
+  stopReason?: unknown;
 }): boolean {
   // Hidden thinking is NOT visible content: it renders as a one-line label
   // that detach absorbs into the run, so it must never split one. Only
   // prose (or anything else that paints above the tools) is a breakpoint.
-  if (!message || message.role !== "assistant" || !Array.isArray(message.content)) return false;
+  if (!message || message.role !== "assistant") return false;
+  if (hasAssistantStopNotice(message) && message.stopReason === "length") return true;
+  if (!Array.isArray(message.content)) return hasAssistantStopNotice(message);
   for (const block of message.content) {
     const candidate = block as
       | { type?: unknown; text?: unknown }
@@ -769,7 +794,7 @@ export function hasLeadingVisibleContent(message: {
       return true;
     }
   }
-  return false;
+  return hasAssistantStopNotice(message);
 }
 
 /** Exact width for the one-line thinking label. The label renders inside a
@@ -1097,6 +1122,7 @@ export function planToolRuns(
     // toolCall, so text between or after tool calls never starts a new run;
     // treating it as a split here made restore disagree with the live screen.
     const parts = message.content;
+    const stopNotice = hasAssistantStopNotice(message);
     let firstTool = -1;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i] as { type?: unknown } | undefined;
@@ -1105,15 +1131,19 @@ export function planToolRuns(
         break;
       }
     }
-    // No tool calls at all: a prose-only message is a visible row of its
-    // own, so it breaks the run (thinking-only renders no row: no break).
+    // No tool calls at all: a prose-only or stop-notice row is a visible
+    // row of its own, so it breaks the run (thinking-only renders no row:
+    // no break).
     if (firstTool < 0) {
-      if (parts.some(visible)) boundary();
+      if (stopNotice || parts.some(visible)) boundary();
       continue;
     }
+    // A length notice renders above this message's own tools even when
+    // there is no text block; a tool-less abort/error has no tools here.
+    if (stopNotice) boundary();
     for (let i = 0; i < firstTool; i++) {
       if (visible(parts[i])) {
-        boundary();
+        if (!stopNotice) boundary();
         break;
       }
     }

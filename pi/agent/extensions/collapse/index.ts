@@ -114,6 +114,7 @@ import {
   pruneTrace,
   traceBoundary,
   traceEntries,
+  traceOnMessageEnd,
   traceOnMessageStart,
   traceOnMessageUpdate,
   traceOnToolExecutionStart,
@@ -133,7 +134,7 @@ export { collapseDefinition };
 
 // Bump on every behavior change: /collapse prints this, so a pasted line
 // always identifies the running code. Forgetting this burned a session.
-const COLLAPSE_REVISION = 123;
+const COLLAPSE_REVISION = 124;
 
 
 /** Slow breather cadence while no run/standalone row is live. */
@@ -728,11 +729,15 @@ export default function (pi: ExtensionAPI) {
     reconcileStreamingLabel(pi, message);
     if (hasThinkingText(message) && !hasProseAfterThinking(message)) wakeBreathe();
   });
-  pi.on("message_end", (_event, ctx) => {
+  pi.on("message_end", (event, ctx) => {
     noteTheme(ctx);
     requestHealingPasses();
     reconcileRows();
     detachPass(pi);
+    // A visible assistant stop line (tool-less error/abort, length) splits
+    // the run after its thinking has had its chance to join the block
+    // above the line.
+    traceOnMessageEnd(event);
     wrappingPass(pi);
   });
   pi.on("tool_execution_start", (event, ctx) => {

@@ -7942,6 +7942,89 @@ function clickFirstRow(comp) {
     }
   }
 
+  // 138. A visible assistant stop line (tool-less error/abort, length)
+  //      splits tool runs live and in history: rows after the error must
+  //      not render inside the block above it.
+  {
+    const mod = await reuseIndex();
+    resetTrace = mod.resetTraceState ?? resetTrace;
+    const tools = new Map();
+    const handlers = new Map();
+    const piE = {
+      registerTool: (t) => tools.set(t.name, t),
+      registerCommand: () => {},
+      on: (e, h) => { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(h); },
+      getSettings: () => ({ outputPad: 1, hideThinkingBlock: true }),
+    };
+    (mod.default ?? mod)(piE);
+    const bash = tools.get("bash");
+    const mk = (id, cmd) => ({ args: { command: cmd }, toolCallId: id, invalidate: () => {},
+      lastComponent: undefined, state: {}, cwd: "/repo", executionStarted: true,
+      argsComplete: true, isPartial: false, expanded: false, showImages: true, isError: false });
+    bash.renderCall({ command: "echo before" }, theme, mk("err-live-1", "echo before"));
+    const errMsg = { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." };
+    await handlers.get("message_start")[0]({ message: errMsg }, {});
+    await handlers.get("message_end")[0]({ message: errMsg }, {});
+    bash.renderCall({ command: "echo after" }, theme, mk("err-live-2", "echo after"));
+    const before = mod.traceEntries.get("err-live-1");
+    const after = mod.traceEntries.get("err-live-2");
+    check("tool-less error message splits live runs",
+      !!before && !!after && after.runId !== before.runId,
+      `${before?.runId}/${after?.runId}`);
+
+    bash.renderCall({ command: "echo mid" }, theme, mk("err-live-3", "echo mid"));
+    const abortMsg = { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Operation aborted" };
+    await handlers.get("message_start")[0]({ message: abortMsg }, {});
+    await handlers.get("message_end")[0]({ message: abortMsg }, {});
+    bash.renderCall({ command: "echo next" }, theme, mk("err-live-4", "echo next"));
+    const mid = mod.traceEntries.get("err-live-3");
+    const next = mod.traceEntries.get("err-live-4");
+    check("tool-less abort message splits live runs",
+      !!mid && !!next && next.runId !== mid.runId,
+      `${mid?.runId}/${next?.runId}`);
+
+    await handlers.get("message_start")[0]({ message: { role: "assistant", content: [], stopReason: "pending" } }, {});
+    bash.renderCall({ command: "echo one" }, theme, mk("err-live-5", "echo one"));
+    const errTools = { role: "assistant", content: [{ type: "toolCall", id: "err-live-5", name: "bash", arguments: { command: "echo one" } }], stopReason: "error", errorMessage: "boom" };
+    await handlers.get("message_start")[0]({ message: errTools }, {});
+    await handlers.get("message_end")[0]({ message: errTools }, {});
+    bash.renderCall({ command: "echo two" }, theme, mk("err-live-6", "echo two"));
+    const five = mod.traceEntries.get("err-live-5");
+    const six = mod.traceEntries.get("err-live-6");
+    check("tool-bearing error message does not split runs",
+      !!five && !!six && six.runId === five.runId,
+      `${five?.runId}/${six?.runId}`);
+
+    // A length notice renders above the truncated message's own tools. Those
+    // rows must move out of the run they joined during streaming, and later
+    // tool-only turns merge below the notice instead of beside it.
+    bash.renderCall({ command: "echo len-one" }, theme, mk("len-live-1", "echo len-one"));
+    bash.renderCall({ command: "echo len-two" }, theme, mk("len-live-2", "echo len-two"));
+    const lenMsg = { role: "assistant", content: [{ type: "toolCall", id: "len-live-2", name: "bash", arguments: { command: "echo len-two" } }], stopReason: "length" };
+    await handlers.get("message_end")[0]({ message: lenMsg }, {});
+    bash.renderCall({ command: "echo len-three" }, theme, mk("len-live-3", "echo len-three"));
+    const l1 = mod.traceEntries.get("len-live-1");
+    const l2 = mod.traceEntries.get("len-live-2");
+    const l3 = mod.traceEntries.get("len-live-3");
+    check("length message moves its own tools to a fresh run",
+      !!l1 && !!l2 && l2.runId !== l1.runId, `${l1?.runId}/${l2?.runId}`);
+    check("tools after length notice merge below it",
+      !!l2 && !!l3 && l3.runId === l2.runId, `${l2?.runId}/${l3?.runId}`);
+
+    const logic = await jiti.import(path.join(HERE, "logic.ts"));
+    const entries = [
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "h1", name: "bash", arguments: {} }], stopReason: "toolUse" } },
+      { type: "message", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "h2", name: "bash", arguments: {} }], stopReason: "toolUse" } },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "h3", name: "bash", arguments: {} }], stopReason: "length" } },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "h4", name: "bash", arguments: {} }], stopReason: "toolUse" } },
+    ];
+    const groups = logic.planToolRuns(entries, (n) => n === "bash");
+    check("planner splits on tool-less error and length notice",
+      JSON.stringify(groups) === JSON.stringify([["h1"], ["h2"], ["h3", "h4"]]),
+      JSON.stringify(groups));
+  }
+
   cleanupTestGlobals();
   restoreEnv();
   if (failures > 0) {

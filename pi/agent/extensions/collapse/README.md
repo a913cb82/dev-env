@@ -193,11 +193,15 @@ are touched and no prototype is modified. `/collapse` reports the live wrap:
 **Transcript rebuilds are safe.** Startup, compaction, session switch, fork and
 tree navigation re-render history. During a rebuild each historical tool gets
 its own run, so old rows never move; then the plan merges contiguous groups
-(split only on user and agent-to-user messages — thinking never splits a
-group) and live turns below resume merging. Stashed thinking state follows
-those run reassignments: a thinking detached between the history render and
-the deferred plan keeps its preview instead of pointing at a run that no
-longer exists.
+(split on user and agent-to-user messages, visible stop lines — tool-less
+error/abort rows and truncation notices — and visible customs; thinking never
+splits a group) and live turns below resume merging. A visible stop line splits
+live runs too (`message_end`): a tool-less error/abort starts a fresh block
+below its line, and a length-truncated message's own tool rows move below its
+truncation notice while later tool-only turns still merge there. Stashed
+thinking state follows those run reassignments: a thinking detached between
+the history render and the deferred plan keeps its preview instead of pointing
+at a run that no longer exists.
 
 **Click depth.** Every run rests as one header line, live or settled
 (`▸4 read · 1 thinking`, duration right; a live run shows its wheel in
