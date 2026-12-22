@@ -104,7 +104,7 @@ function check(name, cond, extra) {
 	check("grandchild guides follow a last parent", /^   └─ /.test(lines[3]) && lines[3].includes("bot"), JSON.stringify(lines));
 	check("no via parent suffix", lines.every((line) => !line.includes("via")), JSON.stringify(lines));
 	check("model shows short id plus thinking level",
-		lines.every((line) => line.includes("m · xhigh") && !line.includes("prov/")), JSON.stringify(lines));
+		lines.every((line) => line.includes("m:xhigh") && !line.includes("prov/") && !line.includes(" · xhigh")), JSON.stringify(lines));
 	// Control: once the descendants drain too, the footer clears.
 	for (const id of ["bot", "m2", "m2a"]) {
 		const row = registry.readRecords(dir).find((r) => r.runId === id);
@@ -271,6 +271,44 @@ function check(name, cond, extra) {
 		}
 		check("disabled progress poke does not touch records", generationReadCount === 0, `reads=${generationReadCount}`);
 		progressOff.dispose();
+	}
+	// Footer shows model:thinking compactly and right-aligns the time each
+	// subagent has been active: live rows tick from now, terminal rows freeze
+	// at finishedAt.
+	{
+		const dirT = fs.mkdtempSync(path.join(os.tmpdir(), "widget-"));
+		const base = Date.now();
+		registry.saveRecord(dirT, {
+			...rec("running-one", "me", "thinking", 1, new Date(base - 65_000).toISOString()),
+			model: "prov/deepseek-v4.1-flash", thinking: "max",
+		});
+		registry.saveRecord(dirT, {
+			...rec("done-one", "me", "completed", 1, new Date(base - 125_000).toISOString()),
+			model: "prov/deepseek-v4.1-flash", thinking: "max",
+			finishedAt: new Date(base - 5_000).toISOString(),
+			updatedAt: new Date(base - 5_000).toISOString(),
+		});
+		const footT = new widget.SubagentStatusWidget(tui, theme, dirT, "me");
+		const linesT = footT.render(80);
+		const runningLine = linesT.find((line) => line.includes("running-one")) ?? "";
+		const doneLine = linesT.find((line) => line.includes("done-one")) ?? "";
+		check("footer renders model:thinking compactly",
+			runningLine.includes("deepseek-v4.1-flash:max") && !runningLine.includes(" · max"),
+			JSON.stringify(runningLine));
+		check("running subagent shows elapsed time at right edge",
+			runningLine.length === 80 && runningLine.endsWith("1m5s"),
+			JSON.stringify(runningLine));
+		check("finished subagent freezes active duration",
+			doneLine.length === 80 && doneLine.endsWith("2m0s"),
+			JSON.stringify(doneLine));
+		const narrow = footT.render(20);
+		const plain = (line) => line.replace(/\x1b\[[0-9;]*m/g, "");
+		check("narrow footer keeps right-aligned time within width",
+			narrow.every((line) => [...plain(line)].length === 20) &&
+				narrow.some((line) => plain(line).endsWith("1m5s")) &&
+				narrow.some((line) => plain(line).endsWith("2m0s")),
+			JSON.stringify(narrow));
+		footT.dispose();
 	}
 	const dismissed = registry.readRecords(dir).find((r) => r.runId === "bot");
 	registry.markFooterDismissed(dir, dismissed, "me", "dismissal-key");

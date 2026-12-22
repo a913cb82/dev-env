@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { newProgressSyncState, subtreeBusy, syncTerminalProgress, type ProgressSyncState } from "./progress.ts";
 import { descendantsOf, executionResultKey, getCachedRecords, hideUncollectedRow, isTerminalStatus, listFooterDismissed, recordGeneration, type UncollectedHideGate } from "./registry.ts";
 import type { AgentRecord } from "./types.ts";
@@ -9,6 +9,46 @@ import type { AgentRecord } from "./types.ts";
  * Freshness is exact anyway: every registry mutation writes a new generation
  * token, which the shared record cache reads on every tick. */
 export const POLL_MS = 2000;
+
+interface FooterRow {
+	left: string;
+	right: string;
+}
+
+/** Compact active duration: `12s`, `5m36s`, `1h2m`. */
+export function formatActiveDuration(ms: number | undefined | null): string {
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+	const secs = Math.floor(ms / 1000);
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	const rest = secs % 60;
+	if (mins < 60) return `${mins}m${rest}s`;
+	return `${Math.floor(mins / 60)}h${mins % 60}m`;
+}
+
+/** How long this record has been active: live rows run to `now`, terminal
+ *  rows freeze at their finish stamp. */
+export function activeDurationMs(record: AgentRecord, now: number = Date.now()): number | undefined {
+	const started = Date.parse(record.startedAt);
+	if (!Number.isFinite(started)) return undefined;
+	const ended = isTerminalStatus(record.status)
+		? Date.parse(record.finishedAt ?? record.updatedAt)
+		: now;
+	if (!Number.isFinite(ended)) return undefined;
+	return Math.max(0, ended - started);
+}
+
+function alignRow(row: FooterRow, width: number): string {
+	if (width <= 0) return "";
+	const rightW = visibleWidth(row.right);
+	if (rightW === 0) return truncateToWidth(row.left, width, "…");
+	if (rightW >= width) return truncateToWidth(row.right, width, "…");
+	const leftBudget = width - rightW - 1;
+	const left = leftBudget > 0 ? truncateToWidth(row.left, leftBudget, "…") : "";
+	const leftW = visibleWidth(left);
+	const gap = Math.max(1, width - leftW - rightW);
+	return `${left}${" ".repeat(gap)}${row.right}`;
+}
 
 function statusIcon(record: AgentRecord): string {
 	switch (record.status) {
@@ -40,7 +80,7 @@ function statusColor(record: AgentRecord): "success" | "error" | "accent" | "dim
  * has read it. No interaction: control flow is the tools, not the UI.
  */
 export class SubagentStatusWidget implements Component {
-	private lines: string[] = [];
+	private rows: FooterRow[] = [];
 	private lastKey = "";
 	private timer: ReturnType<typeof setInterval>;
 
@@ -154,7 +194,7 @@ export class SubagentStatusWidget implements Component {
 			});
 	}
 
-	private build(records?: readonly AgentRecord[]): string[] {
+	private build(records?: readonly AgentRecord[], now: number = Date.now()): FooterRow[] {
 		const rows = this.outstanding(records);
 		if (rows.length === 0) return [];
 		// Compact box-drawing tree: roots bare, children on ├─/└─ branches,
@@ -191,10 +231,13 @@ export class SubagentStatusWidget implements Component {
 			const icon = this.theme.fg(statusColor(record), statusIcon(record));
 			const activity = record.currentTool || record.activity || record.status;
 			const adopted = record.adoptedFrom ? ` · adopted` : "";
-			// Short model id (provider prefix dropped) plus thinking level.
+			// Short model id (provider prefix dropped) with `:thinking`.
 			const model = record.model.split("/").pop() || record.model;
-			const thinking = record.thinking ? ` · ${record.thinking}` : "";
-			return `${prefixFor(record)}${icon} ${record.name} ${this.theme.fg("dim", `${model}${thinking} · ${activity}${adopted}`)}`;
+			const modelLabel = record.thinking ? `${model}:${record.thinking}` : model;
+			const left = `${prefixFor(record)}${icon} ${record.name} ${this.theme.fg("dim", `${modelLabel} · ${activity}${adopted}`)}`;
+			const duration = formatActiveDuration(activeDurationMs(record, now));
+			const right = duration ? this.theme.fg("dim", duration) : "";
+			return { left, right };
 		});
 	}
 
@@ -222,16 +265,17 @@ export class SubagentStatusWidget implements Component {
 		const records = showProgress && !mainDriving ? getCachedRecords(this.agentDir) : undefined;
 		const busy = records ? descendantsOf(records, this.currentRunId).some((record) => !isTerminalStatus(record.status)) : false;
 		syncTerminalProgress(this.progress, this.tui.terminal, { showProgress, mainDriving, busy });
-		const lines = this.build(records);
-		const key = lines.join("\n");
+		const rows = this.build(records, Date.now());
+		const key = rows.map((row) => `${row.left}\0${row.right}`).join("\n");
 		if (key === this.lastKey) return;
 		this.lastKey = key;
-		this.lines = lines;
+		this.rows = rows;
 		this.tui.requestRender();
 	}
 
 	render(width: number): string[] {
-		return this.lines.map((line) => truncateToWidth(line, width, "…"));
+		const w = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+		return this.rows.map((row) => alignRow(row, w));
 	}
 
 	invalidate(): void {

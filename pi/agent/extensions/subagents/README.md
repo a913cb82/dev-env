@@ -172,10 +172,14 @@ The `--subagent-depth N` Pi flag overrides configured depth for the tree; descen
 While subagents are outstanding, a passive footer lists them, indented by depth:
 
 ```text
-● auth-reviewer · openai-codex/gpt-5.5 · running grep
-  ● sub-scanner · openai-codex/gpt-5.5 · thinking
-● test-runner · openai-codex/gpt-5.5 · running npm test
+● auth-reviewer gpt-5.5:max · running grep                                       1m12s
+  ● sub-scanner gpt-5.5:high · thinking                                            45s
+● test-runner gpt-5.5:off · running npm test                                      2m8s
 ```
+
+Each row shows the short model id with its thinking level (`model:thinking`)
+and the time it has been active, right-aligned: live rows count from
+`startedAt` to now, terminal rows freeze at `finishedAt`.
 
 A child disappears the moment its result is read by its direct parent via `check_subagents`. Grandchildren disappear when *their* parent reads them, not when the root inspects them. Non-direct rows always name their parent (`· via <name>`) so an orphaned run never looks like a promoted child once its parent is collected. Each `check_subagents` row includes its transcript path (`· transcript <path>`) when available. Uncollected terminal rows hide once terminal over 10 minutes, same as in `check_subagents`. There is no interactive panel or transcript viewer: use `check_subagents` and the child's session file for history.
 
